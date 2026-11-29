@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import math
+import socket
 from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -99,6 +101,29 @@ class Hub:
             await self.send(ws, msg)
 
 
+TT_AP_IP = "192.168.10.1"   # 실제 TT 주소 (djitellopy 기본, TT Wi-Fi 직접 연결)
+
+
+def route_hint(host: str, err: BaseException | None = None) -> str:
+    """실제 드론 연결 실패 로그에 덧붙일 '이 노트북이 지금 어느 네트워크에 있는지' (원인 구분용).
+    UDP connect는 패킷을 보내지 않고 경로만 고른다."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, 8889))
+        ip = s.getsockname()[0]
+    except OSError:
+        return f" | 노트북에서 드론({host})으로 가는 길이 없음 — Wi-Fi가 드론에 연결됐는지 확인"
+    finally:
+        s.close()
+    same = ip.rsplit(".", 1)[0] == host.rsplit(".", 1)[0]
+    if same:
+        if getattr(err, "errno", None) in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EPERM, errno.EACCES):
+            return (f" | 노트북 주소 {ip} (드론 네트워크 맞음) — 운영체제가 이 프로그램의 드론 접속을 막음. "
+                    "Mac: start_real_drone.command로 켰는지, 가상환경이 uv Python인지 확인 (README 「실행하기 (Mac)」)")
+        return f" | 노트북 주소 {ip} (드론 네트워크 맞음 — 드론이 대답하지 않음: 드론 재시작, 다른 앱 연결 끊기)"
+    return f" | 노트북 주소 {ip}: 드론 네트워크({host.rsplit('.', 1)[0]}.x)가 아님 — Wi-Fi를 드론에 연결"
+
+
 def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | None = None) -> FastAPI:
     """car_link: 차 연결 (car.make_car_link). None이면 차 기능 없음 (config.car = null)."""
     hub = Hub()
@@ -128,7 +153,8 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
                     await backend.connect()
                     log.info("backend %s connected", backend.name)
                 except Exception as e:  # noqa: BLE001
-                    log.warning("backend %s connect failed: %s", backend.name, e)
+                    log.warning("backend %s connect failed: %s%s", backend.name, e,
+                                route_hint(TT_AP_IP, e) if backend.name == "real" else "")
             await asyncio.sleep(RECONNECT_PERIOD_S)
 
     async def state_loop() -> None:

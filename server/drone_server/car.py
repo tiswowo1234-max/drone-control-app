@@ -25,10 +25,15 @@ from __future__ import annotations
 import abc
 import asyncio
 import contextlib
+import dataclasses
+import itertools
 import json
 import logging
 import math
+import os
+import sys
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .safety import SafetyError
@@ -283,6 +288,114 @@ class BleCarLink(CarLink):
                 await c.disconnect()
 
 
+class HelperCarLink(CarLink):
+    """차 블루투스를 별도 프로세스(car_ble_helper)에서 돌리고 표준 입출력으로 주고받는다 (Mac 기본, `[car] ble_process`).
+
+    macOS는 블루투스 권한이 없는 프로세스를 강제 종료한다 → 블루투스를 별도 프로세스로 두어 서버(드론 제어)는 살아 있게 한다.
+    이 클래스는 bleak를 불러오지 않는다. 도우미가 죽으면 RECONNECT_S 뒤 다시 띄운다.
+    """
+    name = "ble"
+    SEND_TIMEOUT_S = 5.0
+
+    def __init__(self, cfg: CarCfg, argv: list[str] | None = None):
+        super().__init__()
+        self.cfg = cfg
+        self.argv = argv or [sys.executable, "-m", "drone_server.car_ble_helper"]
+        self.proc: asyncio.subprocess.Process | None = None
+        self._ids = itertools.count(1)
+        self._waiting: dict[int, asyncio.Future] = {}
+        self._write_lock = asyncio.Lock()
+
+    async def _write(self, obj: dict) -> None:
+        p = self.proc
+        if p is None or p.stdin is None or p.returncode is not None:
+            raise CarLinkError("차 블루투스 도우미가 실행 중이 아닙니다")
+        async with self._write_lock:
+            p.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            await p.stdin.drain()
+
+    async def run(self, on_line: LineSink) -> None:
+        server_root = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ, PYTHONPATH=server_root + os.pathsep + os.environ.get("PYTHONPATH", ""),
+                   PYTHONIOENCODING="utf-8")
+        while True:
+            try:
+                self.message = "차 블루투스 도우미 시작 중"
+                self.proc = await asyncio.create_subprocess_exec(
+                    *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    cwd=server_root, env=env, limit=1 << 16)
+                cfg = {f.name: getattr(self.cfg, f.name) for f in dataclasses.fields(self.cfg)}
+                await self._write({"t": "cfg", **cfg})
+                assert self.proc.stdout is not None
+                while True:
+                    raw = await self.proc.stdout.readline()
+                    if not raw:
+                        break
+                    try:
+                        m = json.loads(raw)
+                    except ValueError:
+                        continue
+                    t = m.get("t")
+                    if t == "line":
+                        on_line(str(m.get("line", "")))
+                    elif t == "status":
+                        self.connected, self.message = bool(m.get("connected")), str(m.get("message", ""))
+                    elif t == "sent":
+                        fut = self._waiting.pop(m.get("id"), None)
+                        if fut is not None and not fut.done():
+                            fut.set_result(m)
+                    elif t == "log":
+                        level = getattr(logging, str(m.get("level", "INFO")), logging.INFO)
+                        log.log(level, "[BLE 도우미] %s", m.get("msg"))
+                code = await self.proc.wait()
+                log.warning("car BLE helper exited (code %s)", code)
+                self.message = f"차 블루투스 도우미가 꺼졌습니다 (코드 {code}) — 다시 시작합니다"
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self.message = f"차 블루투스 도우미 오류: {e}"
+                log.warning("car BLE helper error: %r", e)
+            finally:
+                self.connected = False
+                for fut in self._waiting.values():
+                    if not fut.done():
+                        fut.set_exception(CarLinkError("차 블루투스 도우미가 꺼졌습니다"))
+                self._waiting.clear()
+                p, self.proc = self.proc, None
+                if p is not None and p.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        p.kill()
+            await asyncio.sleep(RECONNECT_S)
+
+    async def send_line(self, line: str) -> None:
+        if not self.connected:
+            raise CarLinkError("차와 BLE로 연결되어 있지 않습니다")
+        mid = next(self._ids)
+        fut = asyncio.get_running_loop().create_future()
+        self._waiting[mid] = fut
+        try:
+            await self._write({"t": "send", "id": mid, "line": line})
+            r = await asyncio.wait_for(fut, self.SEND_TIMEOUT_S)
+        except asyncio.TimeoutError as e:
+            raise CarLinkError("차 블루투스 도우미가 응답하지 않습니다") from e
+        finally:
+            self._waiting.pop(mid, None)
+        if not r.get("ok"):
+            raise CarLinkError(str(r.get("error") or "BLE 전송 실패"))
+
+    async def close(self) -> None:
+        p = self.proc
+        if p is None or p.returncode is not None:
+            return
+        with contextlib.suppress(Exception):
+            await self._write({"t": "close"})   # 도우미가 차에 STOP을 보내고 끝난다
+        try:
+            await asyncio.wait_for(p.wait(), 4.0)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+
+
 class MockCarLink(CarLink):
     """가짜 차: 조원 펌웨어(OpenRB_PoliceCar.ino, 2026-11-25 받음)의 명령 처리를 그대로 흉내 낸다.
 
@@ -442,6 +555,9 @@ class MockCarLink(CarLink):
 def make_car_link(settings: Settings, time_scale: float = 1.0) -> CarLink | None:
     mode = settings.car.mode
     if mode == "ble":
+        how = settings.car.ble_process
+        if how == "separate" or (how == "auto" and sys.platform == "darwin"):
+            return HelperCarLink(settings.car)
         return BleCarLink(settings.car)
     if mode == "mock":
         return MockCarLink(settings.car, time_scale)

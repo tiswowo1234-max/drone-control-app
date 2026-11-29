@@ -97,6 +97,9 @@ class CarCfg:
     route_start_timeout_s: float = 2.0
     mock_start_cm: tuple[float, float] = (120.0, 70.0)
     mock_start_yaw_deg: float = 0.0
+    # 블루투스를 서버와 같은 프로세스에서 쓸지: auto(Mac만 따로) | same | separate
+    # Mac은 블루투스 권한이 없으면 그 프로세스를 강제 종료하므로, 서버(드론 제어)와 분리한다 (2026-11-29)
+    ble_process: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,10 @@ class TelloCfg:
     face_settle_s: float = 0.5          # 회전 뒤 센서·카메라가 안정될 때까지 기다리는 시간
     # 속도 명령 rc (UGV 따라가기, 2026-11-25): rc 값(-100~100) = cm/s x rc_per_cm_s. 실물에서 맞춰야 한다
     rc_per_cm_s: float = 1.0
+    # real 전용: djitellopy 명령 응답 기다리는 시간·시도 횟수 (기본값 = djitellopy 기본 7초·3번).
+    # 3번이면 7초 넘게 걸린 이동·회전을 다시 보내 두 번 실행된다(2026-11-29 실물: go 두 번, cw 163 → 326°).
+    cmd_timeout_s: float = 7.0
+    cmd_retries: int = 3
 
 
 @dataclass(frozen=True)
@@ -389,6 +396,8 @@ def validate(s: Settings) -> None:
             errs.append(f"[{cfg_name}] go_axes는 'sdk' 또는 'sim'이어야 합니다")
         if not 10 <= c.speed_cm_s <= 100:
             errs.append(f"[{cfg_name}] speed_cm_s는 10~100이어야 합니다")
+        if c.cmd_timeout_s <= 0 or c.cmd_retries < 1:
+            errs.append(f"[{cfg_name}] cmd_timeout_s > 0, cmd_retries >= 1 이어야 합니다")
     allowed = {"mock": ("estimate", "vision"), "sim": ("estimate", "sim_truth", "vision"),
                "real": ("estimate", "mission_pad", "vision")}
     for name, ok in allowed.items():
@@ -413,6 +422,8 @@ def validate(s: Settings) -> None:
         errs.append("[car] mode는 ble | mock | off 중 하나여야 합니다")
     if not (0 < c.max_speed_mm_s <= 200 and 0 < c.max_omega_rad_s <= 3 and 0 < c.route_speed_mm_s <= c.max_speed_mm_s):
         errs.append("[car] 속도 값이 이상합니다 (0 < route_speed_mm_s <= max_speed_mm_s <= 200, max_omega_rad_s <= 3)")
+    if c.ble_process not in ("auto", "same", "separate"):
+        errs.append("[car] ble_process는 auto | same | separate 중 하나여야 합니다")
     if c.max_points < 2 or c.chunk_bytes < 1 or c.drive_timeout_s <= 0:
         errs.append("[car] max_points >= 2, chunk_bytes >= 1, drive_timeout_s > 0 이어야 합니다")
     f = s.follow

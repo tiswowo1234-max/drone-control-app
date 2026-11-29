@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ..models import Pose
@@ -50,6 +51,21 @@ def set_camera_mode(t: Any, mode: str) -> None:
         t.send_control_command("streamoff")
 
 
+def limit_command_retries(t: Any, timeout_s: float) -> None:
+    """djitellopy 명령의 대답 대기 시간을 timeout_s 이상으로 늘린다 (시도 횟수는 Tello(retry_count=)로).
+
+    djitellopy는 대답이 7초 안에 없으면 같은 명령을 다시 보낸다(기본 3번). TT는 첫 명령을 이미 실행 중이라
+    이동·회전이 두 번 실행된다 — 2026-11-29 실물: 'go 26 9 -29'(하강 포함)·'cw 163'이 7초를 넘겨 다시 보내져
+    태그를 지나치고 326° 돌았다. 그래서 다시 보내지 않고(cmd_retries = 1) 대신 충분히 기다린다.
+    send_control_command의 timeout 기본값은 함수를 만들 때 7초로 박혀 있어, 이 객체의 메서드를 감싸서 바꾼다."""
+    orig = t.send_control_command
+    limit = int(math.ceil(timeout_s))   # djitellopy는 timeout이 int가 아니면 거부한다 (enforce_types)
+
+    def send_control_command(command: str, timeout: int = limit) -> bool:
+        return orig(command, timeout=max(int(math.ceil(timeout)), limit))
+    t.send_control_command = send_control_command
+
+
 def create_real_backend(settings: Settings) -> TelloBackend:
     try:
         from djitellopy import Tello  # noqa: PLC0415 — 실제 라이브러리
@@ -61,7 +77,8 @@ def create_real_backend(settings: Settings) -> TelloBackend:
     use_pads = cfg.pos_source == "mission_pad"
 
     def make() -> Any:
-        t = Tello()
+        t = Tello(retry_count=cfg.cmd_retries)
+        limit_command_retries(t, cfg.cmd_timeout_s)
         orig_connect = t.connect
 
         def connect(*a, **kw):
