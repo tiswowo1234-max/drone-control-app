@@ -88,8 +88,8 @@ Windows와 같은 순서이고, `.bat` 대신 `.command` 파일을 Finder에서 
 - **드론 없이 시험:** `start_demo_no_drone.command` — 폰은 Mac과 같은 Wi-Fi에 연결.
 - **실제 드론:** 드론을 **껐다 켠 뒤** Mac Wi-Fi를 TT에 연결 → `start_real_drone.command`.
   - 드론은 켠 뒤 처음 말을 건 프로그램에만 대답합니다. 확인 도구(`server/tools/tt_check.py`)를 먼저 돌렸다면 드론을 다시 켜고 서버를 켭니다.
-- **폰 연결 = USB 선 (adb reverse):** 드론 Wi-Fi는 거기 붙은 기기끼리 연결을 막고(폰 → Mac 핑 안 됨), 갤럭시 USB 테더링(RNDIS)은 macOS가 지원하지 않습니다.
-  그래서 USB 디버깅 통로를 씁니다(2026-11-29).
+- **폰 연결 = USB 선 (adb reverse), Mac에서 확인된 방법:** Windows처럼 폰을 드론 Wi-Fi에 같이 붙이는 방식은 Mac 시험(2026-11-29)에서 연결되지 않았고
+  (같은 시각 Mac 서버 쪽 문제가 겹쳐 원인 미확정), 갤럭시 USB 테더링(RNDIS)은 macOS가 지원하지 않아 USB 디버깅 통로를 씁니다.
   1. 처음 한 번: 터미널에서 `brew install --cask android-platform-tools`, 폰은 설정 → 휴대전화 정보 → 소프트웨어 정보 → 빌드번호 7번 누르기 → 개발자 옵션 → **USB 디버깅** 켜기.
   2. 폰을 USB 선으로 Mac에 연결 → 폰의 "USB 디버깅 허용"에서 **허용**.
   3. `start_*.command`가 서버를 켜면서 통로를 자동으로 만듭니다(시작 창 `[USB 폰] 연결 통로 준비됨`). 앱 ⚙ 주소는 **`127.0.0.1`**.

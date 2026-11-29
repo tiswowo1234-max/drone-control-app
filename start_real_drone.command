@@ -13,7 +13,7 @@ echo
 echo " [실제 드론] 중계 서버 + 위치 인식 연결 프로그램을 켭니다."
 echo " 확인: 드론 전원 ON, Mac Wi-Fi = TT, 드론은 정문에서 지도 위쪽을 보게 놓고 켰는지"
 echo " 차(UGV): 차 전원 ON, Mac 블루투스 ON, 폰의 Police Car 웹앱은 차 연결 해제 (차는 서버가 연결)"
-echo " 휴대폰: USB 선으로 Mac에 연결 + USB 디버깅 켜기 (앱 주소 127.0.0.1). 드론 Wi-Fi로는 폰이 Mac에 닿지 않음"
+echo " 휴대폰: USB 선으로 Mac에 연결 + USB 디버깅 켜기 (앱 주소 127.0.0.1) — Mac에서 확인된 방법"
 echo
 
 if server_up; then

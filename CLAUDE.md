@@ -143,8 +143,9 @@
   - 비행 무대: 약 3m 실내에 인쇄 지도(`map/KAIST_map_PRINT_2500x2500mm.eps`)와 AprilTag 39개(tag36h11, 40mm)를 깐다. 미션패드는 쓰지 않는다.
 - **네트워크(실물):**
   - 노트북 내장 Wi-Fi → TT
-  - 인터넷·휴대폰은 USB 테더링 또는 USB Wi-Fi 동글(대기). **드론 Wi-Fi에 폰을 같이 붙이면 안 됨**(드론 Wi-Fi가 기기끼리 연결을 막음, 2026-11-29)
-  - **협업자 Mac(2026-11-29~, `~/dev/drone-control-app`):** 갤럭시 USB 테더링(RNDIS) 미지원 → 폰은 USB 디버깅 + `adb reverse`, 앱 주소 `127.0.0.1`.
+  - 휴대폰: 동글 전 임시로 **드론 Wi-Fi에 같이 연결**(Windows에서 11-21~25 실물 비행에 사용, 앱 주소 = 노트북 `192.168.10.x`). 인터넷은 유선 또는 USB 테더링. 계획은 USB Wi-Fi 동글(대기)
+  - **협업자 Mac(2026-11-29~, `~/dev/drone-control-app`):** 폰은 USB 디버깅 + `adb reverse`, 앱 주소 `127.0.0.1`(확인된 방법).
+    폰을 드론 Wi-Fi에 같이 붙이는 방식은 Mac에서 안 됐지만 같은 시각 Mac 서버 쪽 문제가 겹쳐 원인 미확정(폰 → Mac 핑 무응답. 안드로이드 핑 무응답·모바일 데이터 전환일 수도). 갤럭시 USB 테더링(RNDIS)은 macOS 미지원.
     Python은 uv Python(python.org·Homebrew는 macOS가 드론 접속을 막음), 실행은 `start_*.command`(README 「실행하기 (Mac)」)
   - 드론은 켠 뒤 처음 말을 건 프로그램에만 대답한다 → 확인 도구를 먼저 돌렸다면 드론을 껐다 켜고 서버를 켠다
 - **Claude 세션은 격리 공간에서 실행된다:** 프로젝트 밖 사용자 폴더(`C:\Users\tiswo\AppData` 등)에 쓴 파일은 사용자 터미널에서 보이지 않는다.
