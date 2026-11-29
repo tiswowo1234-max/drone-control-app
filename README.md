@@ -79,19 +79,32 @@ cd vision
 ## 실행하기 (Mac)
 Windows와 같은 순서이고, `.bat` 대신 `.command` 파일을 Finder에서 **더블클릭**합니다(터미널 창 두 개가 새로 열림).
 - **준비(처음 한 번):**
-  - Python 3.11 이상: 터미널에서 `brew install python@3.12`. 가상환경은 처음 실행할 때 자동으로 만듭니다.
+  - Python: **uv로 설치한 Python**을 씁니다. 터미널에서 `brew install uv` → `uv python install 3.12`. 가상환경은 처음 실행할 때 자동으로 만듭니다.
+    python.org·Homebrew Python은 실행될 때 "Python.app"으로 바뀌어 macOS "로컬 네트워크" 권한을 따로 요구하는데, 권한 창 없이 거부돼
+    드론의 대답·상태·영상을 못 받습니다(2026-11-29 실물). uv Python은 앱 묶음이 없는 보통 명령이라 이 제한을 받지 않습니다.
   - **저장소 폴더 경로에 `:`가 있으면 안 됩니다**(Mac에서 Python 가상환경을 만들 수 없음). 예: `~/dev/drone-control-app`.
   - 처음 더블클릭할 때 "확인되지 않은 개발자" 경고가 뜨면: 파일을 **오른쪽 클릭 → 열기**. 실행 권한이 없다고 하면 터미널에서
     `chmod +x start_*.command server/run_server.sh vision/run_bridge.sh`.
 - **드론 없이 시험:** `start_demo_no_drone.command` — 폰은 Mac과 같은 Wi-Fi에 연결.
-- **실제 드론:** `start_real_drone.command` — Mac Wi-Fi를 TT에 연결. 폰은 **TT Wi-Fi에 함께 연결**하면 Mac과 같은 네트워크가 됩니다
-  (안드로이드 USB 테더링은 Mac에서 기본으로 안 됨). 실행 창에 나온 `192.168.10.x` 주소를 앱 ⚙에 넣습니다.
+- **실제 드론:** 드론을 **껐다 켠 뒤** Mac Wi-Fi를 TT에 연결 → `start_real_drone.command`.
+  - 드론은 켠 뒤 처음 말을 건 프로그램에만 대답합니다. 확인 도구(`server/tools/tt_check.py`)를 먼저 돌렸다면 드론을 다시 켜고 서버를 켭니다.
+- **폰 연결 = USB 선 (adb reverse), Mac에서 확인된 방법:** Windows처럼 폰을 드론 Wi-Fi에 같이 붙이는 방식은 Mac 시험(2026-11-29)에서 연결되지 않았고
+  (같은 시각 Mac 서버 쪽 문제가 겹쳐 원인 미확정), 갤럭시 USB 테더링(RNDIS)은 macOS가 지원하지 않아 USB 디버깅 통로를 씁니다.
+  1. 처음 한 번: 터미널에서 `brew install --cask android-platform-tools`, 폰은 설정 → 휴대전화 정보 → 소프트웨어 정보 → 빌드번호 7번 누르기 → 개발자 옵션 → **USB 디버깅** 켜기.
+  2. 폰을 USB 선으로 Mac에 연결 → 폰의 "USB 디버깅 허용"에서 **허용**.
+  3. `start_*.command`가 서버를 켜면서 통로를 자동으로 만듭니다(시작 창 `[USB 폰] 연결 통로 준비됨`). 앱 ⚙ 주소는 **`127.0.0.1`**.
+  4. 선을 다시 꽂았으면 `tools/mac/phone_usb.command`를 더블클릭. 선이 빠지면 앱이 끊기고 드론은 3초 뒤 자동 착륙합니다.
 - **차(UGV) 블루투스:** 처음 한 번 터미널에서 `server/.venv/bin/python server/tools/ble_scan.py`로 차가 보이는지 확인합니다.
   "터미널이 블루투스를 사용하려고 합니다" 창이 뜨면 **허용**. 거부하면 macOS가 서버를 바로 종료시킵니다
   (다시 켜기: 시스템 설정 → 개인정보 보호 및 보안 → 블루투스 → 터미널).
-- 직접 실행: `server/run_server.sh real --vision`, `vision/run_bridge.sh` (Windows의 `.bat`과 같은 인자).
-- Mac에서 확인한 것(2026-11-26): 드론 없이 시험 전체, 서버·vision 테스트 전부, UDP 11111 수신, OpenCV FFmpeg.
-  **실물(TT 영상·차 블루투스 연결)은 아직 Mac에서 시험하지 않음.**
+- **차 블루투스는 별도 도우미 프로그램이 맡습니다(Mac 자동, `[car] ble_process = "auto"`).** macOS는 블루투스 권한이 없는 프로그램을
+  즉시 강제 종료하는데, 그때 서버(드론 제어)까지 꺼지지 않게 분리했습니다. 서버 창의 `[BLE 도우미] …` 줄이 그 기록입니다. Windows는 서버 안에서 씁니다.
+- **드론 접속이 `No route to host`로 막힐 때(노트북 주소가 `192.168.10.x`인데):** macOS "로컬 네트워크" 제한입니다(2026-11-29 실물에서 겪은 원인 두 가지).
+  - 서버를 `start_real_drone.command`로 켰는지 — 이 파일은 새 창을 `.command` 파일로 띄웁니다. AppleScript(`do script`)로 띄운 창의 프로그램은 막힙니다.
+  - 가상환경이 uv Python인지 — `.command` 파일이 자동으로 다시 만듭니다. python.org·Homebrew Python은 막힙니다.
+  - 서버 창의 드론 연결 실패 줄 끝에 "노트북 주소 …"가 나와 원인(드론 Wi-Fi 아님 / 운영체제가 막음 / 드론 무응답)을 알려 줍니다.
+- 직접 실행: 터미널 앱에서 `server/run_server.sh real --vision`, `vision/run_bridge.sh` (Windows의 `.bat`과 같은 인자).
+- Mac에서 확인한 것(2026-11-29 실물): 드론 연결·하단 카메라 영상·폰 앱(USB)·차 블루투스(도우미), 이륙 → 초기 정렬(3초) → 출동 3번 → 착륙.
 
 ### 앱
 - 안드로이드: 빌드한 APK를 설치 → 오른쪽 위 ⚙에 노트북 주소 입력(예: `192.168.0.10`).
