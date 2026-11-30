@@ -17,7 +17,9 @@ DEFAULT_SETTINGS_PATH = REPO_ROOT / "config" / "settings.toml"
 # 위치 추적 카메라 모드 (docs/api.md 11장): esp32 = XIAO ESP32 컬러, tt_down = TT 하단 카메라(흑백 320x240)
 VISION_MODES = ("esp32", "tt_down")
 # border = 검은 테두리 사진 확인(2026-11-30 기본, api.md 14장) / slot = S1~S4 슬롯 촬영(꺼 둠) / photo_finder = 조원 사진 찾기
-INCIDENT_METHODS = ("border", "slot", "photo_finder")
+INCIDENT_METHODS = ("border", "slot", "tag", "photo_finder")
+# 앱 설정에서 고르는 사건 경보 모드 (v0.10, api.md 15장): mode 1 border / mode 2 slot / mode 3 tag
+INCIDENT_MODES = ("border", "slot", "tag")
 DETECT_BACKENDS = ("openai", "fake")
 
 
@@ -76,7 +78,8 @@ class IncidentCfg:
     dedup_s: float = 30.0         # 같은 슬롯/장소가 이 시간 안에 다시 오면 중복
     keep: int = 20                # 메모리에 두는 최근 사건 수
     max_photo_kb: float = 500.0   # 사진 한 장 최대 크기 (디코딩 후)
-    method: str = "border"        # vision/의 보고 방식. slot이 아니면 config.photo_slots = [] (v0.9)
+    method: str = "border"        # 서버를 켰을 때의 사건 경보 모드 (앱에서 바꿈, v0.10 15장)
+    alert_tag_ids: tuple[int, ...] = (0, 4, 16, 19)   # mode 3 경보 태그 (지도 태그 번호)
     # LLM 판별 (2026-11-30 켬, api.md 14.5). 조원 LLM_detects(OpenAI) 기본값
     detect: bool = False
     detect_backend: str = "openai"
@@ -404,6 +407,12 @@ def _car(table: dict[str, Any] | None) -> CarCfg:
     return replace(c, mock_start_cm=(float(st[0]), float(st[1])), start_cm=(float(s0[0]), float(s0[1])))
 
 
+def _incident(table: dict[str, Any] | None) -> IncidentCfg:
+    c = _sub(IncidentCfg, table)
+    ids = c.alert_tag_ids
+    return replace(c, alert_tag_ids=tuple(ids) if isinstance(ids, (list, tuple)) else ())
+
+
 def _follow(raw: dict[str, Any]) -> FollowCfg:
     """[follow] + 따라가기 거리는 vision과 함께 쓰는 [ugv] follow_distance_cm에서 읽는다."""
     table = dict(raw.get("follow") or {})
@@ -451,7 +460,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         sim_calibration=_sub(SimCalibration, raw.get("sim_calibration")),
         vision=_sub(VisionCfg, raw.get("vision")),
         video=_sub(VideoCfg, raw.get("video")),
-        incident=_sub(IncidentCfg, raw.get("incident")),
+        incident=_incident(raw.get("incident")),
         bridge=_sub(BridgeCfg, raw.get("bridge")),
         align=_sub(AlignCfg, raw.get("align")),
         photo_slots=_photo_slots(raw.get("photo_slots", [])),
@@ -514,6 +523,8 @@ def validate(s: Settings) -> None:
         errs.append("[follow] 값이 이상합니다 (period_s·gain_per_s > 0, edge_lookahead_s >= 0, 0 < max_speed_cm_s <= 100, "
                     "0 < lost_s <= coast_s, 0 <= coast_scale <= 1)")
     inc = s.incident
+    if not inc.alert_tag_ids or not all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in inc.alert_tag_ids):
+        errs.append("[incident] alert_tag_ids는 0 이상 정수 목록이어야 합니다")
     if inc.method not in INCIDENT_METHODS:
         errs.append(f"[incident] method는 {' | '.join(INCIDENT_METHODS)} 중 하나여야 합니다")
     if inc.detect_backend not in DETECT_BACKENDS:

@@ -49,6 +49,7 @@ class DroneState {
     this.batteryPct,
     this.vision,
     this.car,
+    this.incidentMode,
   });
 
   final double? ts;
@@ -66,8 +67,16 @@ class DroneState {
   /// 차(UGV) 상태 (v0.8 13장). 서버에 차 기능이 없으면 null.
   final CarStatus? car;
 
+  /// (v0.10 15장) 서버의 지금 사건 경보 모드 (`border` / `slot` / `tag`). 이전 서버면 null.
+  final String? incidentMode;
+
   /// 위치 추적 모드를 바꿀 수 있는 드론 상태인지 (docs/api.md 11장: 착지·호버링일 때만)
   bool get canSwitchVision => mode == 'idle' || mode == 'hovering';
+
+  /// 사건 경보 모드를 바꿀 수 있는 드론 상태인지 (docs/api.md v0.10 15.1:
+  /// 착지·호버링·비상정지 후 바닥에서만. 아니면 서버가 BUSY)
+  bool get canSwitchIncidentMode =>
+      mode == 'idle' || mode == 'hovering' || (mode == 'emergency' && !flying);
 
   factory DroneState.fromJson(Map<String, dynamic> j) {
     final t = j['target'];
@@ -86,9 +95,15 @@ class DroneState {
       batteryPct: _num(j['battery_pct']),
       vision: VisionStatus.fromJson(j['vision']),
       car: CarStatus.fromJson(j['car']),
+      incidentMode: j['incident_mode'] is String ? j['incident_mode'] as String : null,
     );
   }
 }
+
+/// 지도에 맞춰 쓸 사건 경보 모드 (docs/api.md v0.10 15장).
+/// 서버가 `state.incident_mode`를 보내면 그 값. 이전 서버(v0.9 이하)는 슬롯 목록이 있으면 `slot`, 없으면 `border`.
+String effectiveIncidentMode(AppConfig config, DroneState? st) =>
+    st?.incidentMode ?? (config.photoSlots.isNotEmpty ? 'slot' : 'border');
 
 /// `state.car` — 차(UGV, 미니 경찰차) 상태 (docs/api.md v0.8 13장)
 ///
@@ -276,6 +291,7 @@ class Incident {
     this.detectionStatus = 'off',
     this.detectionError,
     this.captureId,
+    this.tagId,
   });
 
   final String id;
@@ -312,6 +328,12 @@ class Incident {
   /// (v0.9) 서버가 요청한 촬영이면 그 id (예: `cap-3`)
   final String? captureId;
 
+  /// (v0.10) mode 3 경보 태그 번호 (`method == 'tag'`), 아니면 null
+  final int? tagId;
+
+  /// mode 3 경보 태그 사건인지 (AI 판별 없음)
+  bool get isTagAlert => method == 'tag';
+
   bool get detectionPending => detectionStatus == 'pending';
 
   /// 판별이 끝났는지 (결과가 왔거나 실패)
@@ -325,8 +347,12 @@ class Incident {
       ? null
       : DateTime.fromMillisecondsSinceEpoch((ts! * 1000).round());
 
-  /// 사람이 읽는 장소 (예: "S4 · slot S4, unnamed building")
+  /// 사람이 읽는 장소 (예: "S4 · slot S4, unnamed building", 경보 태그면 "경보 태그 4번")
   String get placeText {
+    if (isTagAlert) {
+      final t = tagId == null ? '경보 태그' : '경보 태그 $tagId번';
+      return (place != null && place!.isNotEmpty && place != t) ? '$t · $place' : t;
+    }
     final s = slot == null ? null : 'S$slot';
     final parts = <String>[
       ?s,
@@ -371,6 +397,7 @@ class Incident {
       detectionStatus: status,
       detectionError: s('detection_error'),
       captureId: s('capture_id'),
+      tagId: v['tag_id'] is num ? (v['tag_id'] as num).toInt() : null,
     );
   }
 }
@@ -616,6 +643,33 @@ String incidentMethodKo(String? m) => switch (m) {
       'slot' => '슬롯 촬영',
       'photo_finder' => '사진 찾기',
       'border' => '검은 테두리 사진',
+      'tag' => '경보 태그',
+      null => '-',
+      _ => m,
+    };
+
+/// 사건 경보 모드 → 설정 화면 이름 (docs/api.md v0.10 15장).
+/// [tagIds]: mode 3 경보 태그 번호 (`config.alert_tags`). 비어 있으면 번호를 빼고 쓴다.
+String incidentModeTitle(String m, [List<int> tagIds = const []]) => switch (m) {
+      'border' => 'mode 1 · 검은 테두리 사진 (AI 판별)',
+      'slot' => 'mode 2 · S1~S4 슬롯',
+      'tag' => tagIds.isEmpty ? 'mode 3 · 경보 태그' : 'mode 3 · 경보 태그 (${tagIds.join('·')}번)',
+      _ => m,
+    };
+
+/// 사건 경보 모드 → 한 줄 설명
+String incidentModeHelp(String m) => switch (m) {
+      'border' => '출동하다 검은 테두리 사진을 보면 멈춰서 사진 위에 맞춰 찍고, AI(LLM)가 이상 여부를 판별합니다',
+      'slot' => '지도의 보라색 S1~S4를 눌러 출동하면, 슬롯 위에서 떠 있을 때 슬롯 사진을 잘라 알립니다 (AI 판별 없음)',
+      'tag' => '지도의 빨간 마름모 태그가 드론 카메라에 보이면 그 자리에서 멈춰 떠 있고 알립니다 (AI 판별 없음)',
+      _ => '서버가 알려 준 모드입니다',
+    };
+
+/// 사건 경보 모드 → 짧은 이름 (상태 줄용)
+String incidentModeShort(String? m) => switch (m) {
+      'border' => 'mode 1 테두리 사진',
+      'slot' => 'mode 2 슬롯',
+      'tag' => 'mode 3 경보 태그',
       null => '-',
       _ => m,
     };

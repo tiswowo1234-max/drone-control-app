@@ -388,9 +388,10 @@ def test_photo_rel_endpoint_validation(settings):
             assert r.status_code == 400 and r.json()["error"] == code
 
 
-def test_config_photo_slots_empty_in_border_mode(settings):
+def test_config_photo_slots_always_sent_v010(settings):
+    """v0.10: 슬롯은 모드와 상관없이 늘 보내고, 앱이 slot 모드에서만 그린다 (v0.9에서는 border면 빈 목록)."""
     slots = [PhotoSlot(1, "S1", (40.0, 80.0), [(0, 0)] * 4)]
-    for method, n in (("border", 0), ("slot", 1)):
+    for method, n in (("border", 1), ("slot", 1)):
         s = replace(settings, photo_slots=slots, incident=IncidentCfg(method=method))
         with TestClient(create_app(s, MockBackend(s))) as client, client.websocket_connect("/ws") as ws:
             cfg = json.loads(ws.receive_text())

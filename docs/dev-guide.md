@@ -11,6 +11,7 @@
 | 조정 가능한 모든 숫자 | [config/settings.toml](../config/settings.toml) |
 | 진척·시험 결과·남은 일 | [docs/progress.md](progress.md) |
 | 결정과 그 근거 (날짜순) | [docs/decisions.md](decisions.md) |
+| 사건 경보 모드 실물 시험 인수인계 | [docs/handover-incident-modes.md](handover-incident-modes.md) |
 | 서버 실행·동작 규칙 | [server/README.md](../server/README.md) |
 | 위치 인식 연결 프로그램 | [vision/README.md](../vision/README.md) |
 | 앱 코드 | [app/README.md](../app/README.md) |
@@ -337,7 +338,11 @@ state.ugv {x_cm, y_cm, yaw_deg, age_s} ◀────────────�
 - 결정·실측 결과는 `docs/decisions.md` 맨 위에 한 줄 추가합니다. 현재 상태가 바뀌면 `CLAUDE.md` "현재 상태"와 `docs/progress.md`를 고칩니다.
 - 사용자와 문서는 한국어로, 초보자도 따라 할 수 있게 씁니다.
 
-## 12. 검은 테두리 사진 확인 + LLM 판별 (v0.9)
+## 12. 사건 경보 모드 3가지 (v0.10) + 검은 테두리 사진 확인 (v0.9)
+- 앱 설정에서 `border`(mode 1, LLM) / `slot`(mode 2) / `tag`(mode 3) 선택 → `cmd set_incident_mode` → `Controller._c_set_incident_mode` → `VisionLink.set_incident_mode`(연결 프로그램에 `incident_mode`). 지금 값은 `Controller.incident_mode`, `state.incident_mode`. 명세 15장.
+- mode 3: vision이 경보 태그를 보면 `POST /vision/incident`(`method: "tag"`, `tag_id`) → `app.py`가 모드·번호·중복(`Controller.alerted_tags`)을 보고 사건 + `TAG_ALERT` → `Controller.on_tag_alert`가 `moving`·`returning`·`following`이면 미션 취소 + 호버링. 시험 `server/tests/test_modes.py`.
+- LLM은 `method == "border"` 사건만(`app.py`).
+
 - 명세: api.md 14장. 설정: `[inspect]`, `[incident] method = "border"`·`detect`·`llm_*`, 합성 카메라용 `[[demo_photos]]`.
 - 흐름: `goto`가 감지를 켬(`Controller.inspect_armed`) → vision `border.py`가 테두리를 찾아 `POST /vision/photo_rel` →
   `Controller.on_photo_relative`가 `trigger_min_obs`번 보면 출동 미션을 취소하고 `_m_inspect` 시작 →

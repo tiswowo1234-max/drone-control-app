@@ -3,7 +3,8 @@
 - SlotCapture (method = "slot", 2026-11-30부터 끔): 슬롯 네 모서리를 현재 카메라 자세로 화면에 투영 →
   ① 위치 있음 ② 네 모서리 모두 화면 안(slot_margin_px) ③ 짧은 변 ≥ min_slot_px ④ still_s 동안 이동 ≤ still_cm
   이면 슬롯 up 방향이 위로 오게 원근 변환해 crop_width_px 폭으로 자른다. 같은 슬롯은 report_cooldown_s에 한 번.
-- NoCapture (method = "border", v0.9 기본): 아무것도 하지 않음 — 검은 테두리 사진 확인은 bridge/border.py
+- NoCapture (method = "border" / "tag"): 아무것도 하지 않음 — 검은 테두리 사진 확인은 bridge/border.py,
+  경보 태그(v0.10)는 bridge/alert_tags.py
 - PhotoFinderCapture (method = "photo_finder"): 조원 photo_finder.find_photos로 사진을 찾아 보고
   (조원 big_enough 대신 min_slot_px 기준, 슬롯 밖 사진은 same_place_m로 중복 판단).
 """
@@ -241,6 +242,6 @@ def make_capture(s: Settings):
         return SlotCapture(s)
     if s.method == "photo_finder":
         return PhotoFinderCapture(s)
-    if s.method == "border":
+    if s.method in ("border", "tag"):   # 검은 테두리(border.py)·경보 태그(alert_tags.py)는 따로 처리
         return NoCapture()
-    raise ValueError(f"[incident] method는 border/slot/photo_finder: {s.method}")
+    raise ValueError(f"[incident] method는 border/slot/tag/photo_finder: {s.method}")

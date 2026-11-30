@@ -152,8 +152,15 @@ class IncidentStore:
         if capture_id is not None and (not isinstance(capture_id, str) or not capture_id or len(capture_id) > 64):
             raise IncidentError("BAD_REQUEST", "capture_id는 문자열(64자 이하) 또는 null이어야 합니다")
 
+        tag_id = body.get("tag_id")
+        if tag_id is not None and (isinstance(tag_id, bool) or not isinstance(tag_id, int) or tag_id < 0):
+            raise IncidentError("BAD_REQUEST", "tag_id는 0 이상 정수 또는 null이어야 합니다")
+        if method == "tag" and tag_id is None:
+            raise IncidentError("BAD_REQUEST", "method가 tag이면 tag_id가 필요합니다")
+
         now = self._clock()
-        dup = None if capture_id is not None else self._find_duplicate(now, slot, mode, pos)
+        # 촬영 요청(capture_id)·경보 태그(tag, 중복은 컨트롤러가 태그 번호로 판단)는 위치로 중복을 보지 않는다
+        dup = None if (capture_id is not None or method == "tag") else self._find_duplicate(now, slot, mode, pos)
         if dup is not None:
             self.duplicates += 1
             return dup, True
@@ -175,6 +182,7 @@ class IncidentStore:
             "detection_status": "done" if detection is not None else "off",
             "detection_error": None,
             "capture_id": capture_id,
+            "tag_id": tag_id,
         }
         inc = Incident(inc_id, now, data, photo)
         self._items.appendleft(inc)

@@ -283,6 +283,24 @@ class DetectionView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final i = incident;
+    if (i.isTagAlert && i.detectionStatus == 'off') {
+      // v0.10 mode 3 경보 태그: AI 판별을 하지 않는 방식이라 판별 칸 대신 안내만 보인다
+      return Container(
+        key: const Key('tag-alert-info'),
+        padding: const EdgeInsets.all(12),
+        color: Colors.red.shade50,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+                '${i.tagId == null ? '경보 태그' : '경보 태그 ${i.tagId}번'}을 드론 카메라가 인식했습니다',
+                style: _bold),
+            const Text('출동·귀환 중이었다면 드론은 그 자리에서 멈춰 떠 있습니다 (다음 명령은 직접). '
+                'AI 판별은 하지 않는 방식이니 사진을 직접 보고 판단하세요'),
+          ],
+        ),
+      );
+    }
     switch (i.detectionStatus) {
       case 'pending':
         return Container(

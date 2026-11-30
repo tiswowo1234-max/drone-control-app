@@ -137,6 +137,8 @@ class VisionLink:
         self._emit = emit
         self.mode = settings.bridge.default_mode
         self.b.vision_mode = self.mode   # 드론이 연결되면 이 모드로 카메라를 맞춘다
+        # 사건 경보 모드 (v0.10, api.md 15장): border(mode 1) / slot(mode 2) / tag(mode 3). 시험용 photo_finder도 그대로 둔다
+        self.incident_mode = settings.incident.method
         self.video = VideoRelay(settings.video)
         self.bridge: Any = None          # 연결 프로그램의 WebSocket
         self.bridge_mode: str | None = None
@@ -197,6 +199,23 @@ class VisionLink:
         except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
             log.info("vision_mode send failed: %r", e)
 
+    def set_incident_mode(self, mode: str) -> None:
+        """사건 경보 모드를 바꾸고 연결 프로그램에 알린다 (검사는 컨트롤러가 함)."""
+        changed = mode != self.incident_mode
+        self.incident_mode = mode
+        log.info("incident mode → %s%s", mode, "" if changed else " (same)")
+        self._spawn(self._notify_incident_mode(self.bridge))
+
+    async def _notify_incident_mode(self, ws: Any) -> None:
+        if ws is None:
+            return
+        msg = {"type": "incident_mode", "mode": self.incident_mode,
+               "alert_tag_ids": list(self.s.incident.alert_tag_ids)}
+        try:
+            await asyncio.wait_for(ws.send_text(json.dumps(msg)), BRIDGE_SEND_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
+            log.info("incident_mode send failed: %r", e)
+
     async def request_capture(self, cap_id: str) -> bool:
         """사진 확인 촬영 요청 (api.md 14.3) → 연결 프로그램. 보냈으면 True (연결 없음·실패면 False)."""
         ws = self.bridge
@@ -221,6 +240,7 @@ class VisionLink:
             self._spawn(self._close_quietly(old))
         log.info("vision bridge connected")
         await self._notify_bridge(ws)
+        await self._notify_incident_mode(ws)
         sender = asyncio.create_task(self._drone_state_loop(ws))
         try:
             while True:

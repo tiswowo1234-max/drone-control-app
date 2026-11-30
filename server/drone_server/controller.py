@@ -18,12 +18,15 @@ from typing import Any, Awaitable, Callable
 
 from .backends.base import DroneBackend
 from .safety import SafetyError, check_battery, check_target, clamp_alt
-from .settings import VISION_MODES, FollowCfg, Settings
+from .settings import INCIDENT_MODES, VISION_MODES, FollowCfg, Settings
 from .tags import load_tags, nearest_tag
 
 log = logging.getLogger("drone_server.controller")
 
-COMMANDS = ("takeoff", "goto", "stop", "land", "return_home", "emergency", "set_vision_mode", "follow_start")
+COMMANDS = ("takeoff", "goto", "stop", "land", "return_home", "emergency", "set_vision_mode", "follow_start",
+            "set_incident_mode")
+# mode 3 경보 태그를 보면 멈출 비행 상태 (api.md 15.3). 이륙·정렬·착륙·비상정지·사진 확인 중에는 알리기만 한다
+TAG_STOP_MODES = ("moving", "returning", "following")
 FLIGHT_MODES = ("taking_off", "hovering", "moving", "returning", "landing", "following", "inspecting")
 
 EventSink = Callable[[dict], Awaitable[None]]
@@ -127,6 +130,8 @@ class Controller:
         self.photo_map: tuple[float, float] | None = None   # 마지막으로 '측정된' 사진 지도 위치 (cm)
         self.photo_map_at: float | None = None
         self._inspected: list[tuple[float, float, float]] = []   # 최근 확인한 사진 (x cm, y cm, 시각)
+        self._incident_mode = settings.incident.method            # vision_link가 없을 때(시험) 쓰는 값
+        self.alerted_tags: dict[int, str] = {}                     # mode 3: 이미 알린 태그 → 처음 사건 id
         self._goto_target: tuple[float, float] | None = None
         self.inspect_armed = False           # goto로 켜지고, 사진 확인 시작·다른 명령으로 꺼진다 (출동당 한 번)
         self._photo_obs: deque[float] = deque()
@@ -157,6 +162,7 @@ class Controller:
         }
         if self.vision_link is not None:
             msg["vision"] = self.vision_link.state()
+        msg["incident_mode"] = self.incident_mode
         return msg
 
     def _default_z(self, t) -> float:
@@ -175,8 +181,28 @@ class Controller:
         return None if self.ugv_rel_at is None else time.monotonic() - self.ugv_rel_at
 
     # ------------------------------------------------------------------ 사진 확인 (v0.9)
+    @property
+    def incident_mode(self) -> str:
+        """지금 사건 경보 모드 (v0.10): border / slot / tag (앱 설정에서 바꿈)."""
+        vl = self.vision_link
+        m = getattr(vl, "incident_mode", None) if vl is not None else None
+        return m if isinstance(m, str) else self._incident_mode
+
     def _inspect_on(self) -> bool:
-        return self.s.inspect.enabled and self.s.incident.method == "border"
+        return self.s.inspect.enabled and self.incident_mode == "border"
+
+    async def on_tag_alert(self, tag_id: int) -> bool:
+        """mode 3 경보 태그를 처음 봄 → 출동·귀환·따라가기 중이면 멈추고 호버링 (api.md 15.3). 멈췄으면 True."""
+        async with self._lock:
+            t = self.b.telemetry()
+            if not (t.connected and t.flying and self.mode in TAG_STOP_MODES):
+                return False
+            log.info("경보 태그 %d번: %s 중 멈추고 호버링", tag_id, self.mode)
+            await self._cancel_mission()
+            self._disarm()
+            self.mode, self.target = "hovering", None
+            self._start(self._m_hover())
+            return True
 
     def _disarm(self) -> None:
         self.inspect_armed = False
@@ -760,6 +786,22 @@ class Controller:
         if not settled:
             raise SafetyError("BUSY", "착지 상태나 호버링 중에만 카메라를 바꿀 수 있습니다")
         self.vision_link.set_mode(mode)
+
+    async def _c_set_incident_mode(self, msg: dict) -> None:
+        """사건 경보 모드 전환 (v0.10, api.md 15.1). 착지·호버링 중에만 (카메라 전환과 같은 조건)."""
+        mode = msg.get("mode")
+        if mode not in INCIDENT_MODES:
+            raise SafetyError("BAD_REQUEST", f"mode는 {' | '.join(INCIDENT_MODES)} 중 하나여야 합니다")
+        t = self.b.telemetry()
+        settled = self.mode in ("idle", "hovering") or (self.mode == "emergency" and not t.flying)
+        if not settled:
+            raise SafetyError("BUSY", "착지 상태나 호버링 중에만 경보 모드를 바꿀 수 있습니다")
+        self._disarm()
+        if mode != self.incident_mode:
+            self.alerted_tags.clear()   # 다른 모드로 바뀔 때만 초기화 (vision도 같은 규칙 — 같은 모드를 다시 고르면 그대로)
+        self._incident_mode = mode
+        if self.vision_link is not None and hasattr(self.vision_link, "set_incident_mode"):
+            self.vision_link.set_incident_mode(mode)
 
     # ------------------------------------------------------------------ 감시
     async def watchdog_once(self) -> None:

@@ -315,6 +315,11 @@ class DroneClient extends ChangeNotifier {
   Future<CmdResult> setVisionMode(String mode) =>
       sendCommand('set_vision_mode', {'mode': mode});
 
+  /// 사건 경보 모드 전환 (docs/api.md v0.10 4.1·15장). `border` / `slot` / `tag`.
+  /// 착지·호버링이 아니면 서버가 `BUSY`, 목록에 없는 값이면 `BAD_REQUEST`.
+  Future<CmdResult> setIncidentMode(String mode) =>
+      sendCommand('set_incident_mode', {'mode': mode});
+
   /// 모터 즉시 정지(추락). 화면에서 확인 대화상자를 거친 뒤에만 부른다.
   Future<CmdResult> emergency() => sendCommand('emergency', {'confirm': true});
 

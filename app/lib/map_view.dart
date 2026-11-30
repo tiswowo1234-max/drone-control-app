@@ -21,6 +21,8 @@ class MapView extends StatefulWidget {
     this.markerOk = true,
     this.onMarkerMoved,
     this.onSlotTap,
+    this.showSlots = true,
+    this.alertTags = const [],
     this.incidents = const [],
     this.isIncidentAcked,
     this.onIncidentTap,
@@ -46,6 +48,14 @@ class MapView extends StatefulWidget {
 
   /// 사진 슬롯(번호 표시나 사각형 안)을 눌렀을 때. 화면은 그 중심에 출동 목표를 놓는다.
   final ValueChanged<PhotoSlot>? onSlotTap;
+
+  /// 사진 슬롯 S1~S4를 그릴지 (v0.10: 사건 경보 모드가 `slot`일 때만 true)
+  final bool showSlots;
+
+  /// 그릴 경보 태그 (v0.10: 사건 경보 모드가 `tag`일 때만). 위치 모르는 태그는 건너뛴다.
+  final List<AlertTag> alertTags;
+
+  List<PhotoSlot> get _slots => showSlots ? config.photoSlots : const [];
 
   /// 지도에 표시할 사건 (사진 위치 `pos`가 있는 것만 그린다)
   final List<Incident> incidents;
@@ -135,7 +145,7 @@ class _MapViewState extends State<MapView> {
                       Positioned.fill(
                         child: IgnorePointer(
                           child: CustomPaint(
-                            painter: _SlotPainter(coords, widget.config.photoSlots),
+                            painter: _SlotPainter(coords, widget._slots),
                           ),
                         ),
                       ),
@@ -175,7 +185,7 @@ class _MapViewState extends State<MapView> {
       return;
     }
     if (widget.onSlotTap != null) {
-      for (final slot in widget.config.photoSlots) {
+      for (final slot in widget._slots) {
         if (pointInPolygon(cm, slot.corners)) {
           widget.onSlotTap!(slot);
           return;
@@ -197,7 +207,10 @@ class _MapViewState extends State<MapView> {
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        for (final slot in widget.config.photoSlots)
+        for (final t in widget.alertTags)
+          if (t.pos != null)
+            _icon(coords.cmToPx(t.pos!), s, 26, child: _AlertTagLabel(tag: t)),
+        for (final slot in widget._slots)
           _icon(coords.cmToPx(slot.center), s, 30,
               child: _SlotLabel(
                 slot: slot,
@@ -443,6 +456,40 @@ class _SlotLabel extends StatelessWidget {
                     color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// mode 3 경보 태그 (빨간 마름모 + 번호, v0.10 15.3)
+class _AlertTagLabel extends StatelessWidget {
+  const _AlertTagLabel({required this.tag});
+
+  final AlertTag tag;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: '경보 태그 ${tag.id}번 (드론이 보면 멈추고 알림)',
+      child: Stack(
+        key: Key('alert-tag-${tag.id}'),
+        alignment: Alignment.center,
+        children: [
+          Transform.rotate(
+            angle: math.pi / 4,
+            child: Container(
+              width: 18,
+              height: 18,
+              decoration: BoxDecoration(
+                color: Colors.red.shade700.withValues(alpha: 0.9),
+                border: Border.all(color: Colors.white, width: 1.5),
+              ),
+            ),
+          ),
+          Text('${tag.id}',
+              style: const TextStyle(
+                  color: Colors.white, fontWeight: FontWeight.bold, fontSize: 11)),
+        ],
       ),
     );
   }

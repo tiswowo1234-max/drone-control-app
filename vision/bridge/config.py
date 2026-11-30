@@ -10,6 +10,11 @@ PROJECT_DIR = VISION_DIR.parent
 DEFAULT_SETTINGS = PROJECT_DIR / "config" / "settings.toml"
 TEAMMATE_DIR = VISION_DIR / "teammate"
 MODES = ("esp32", "tt_down")
+# (v0.10) 사건 경보 모드: 서버가 ws /vision/video incident_mode로 바꾼다 (docs/api.md 15장).
+# photo_finder(조원 사진 찾기)는 설정 파일로만 고를 수 있는 시험용.
+INCIDENT_MODES = ("border", "slot", "tag")
+INCIDENT_METHODS = INCIDENT_MODES + ("photo_finder",)
+DEFAULT_ALERT_TAG_IDS = (0, 4, 16, 19)   # [incident] alert_tag_ids가 없을 때 (2026-11-30 사용자 선택)
 
 
 @dataclass(frozen=True)
@@ -148,6 +153,7 @@ class Settings:
     ugv: UgvConfig = field(default_factory=UgvConfig)
     inspect: InspectConfig = field(default_factory=InspectConfig)
     demo_photos: tuple[DemoPhoto, ...] = field(default_factory=tuple)
+    alert_tag_ids: tuple[int, ...] = DEFAULT_ALERT_TAG_IDS   # (v0.10) [incident] alert_tag_ids — mode 3 경보 태그
 
     @property
     def border_inspect(self) -> bool:
@@ -189,6 +195,12 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         n = int(s["slot"])
         slots.append(Slot(n, str(s["name"]), (s["center_cm"][0] / 100, s["center_cm"][1] / 100),
                           tuple((c[0] / 100, c[1] / 100) for c in s["corners_cm"]), ups.get(n)))
+    method = str(inc.get("method", "border"))
+    if method not in INCIDENT_METHODS:
+        raise ValueError(f"[incident] method는 {INCIDENT_METHODS} 중 하나여야 합니다: {method}")
+    alert_ids = parse_alert_tag_ids(inc.get("alert_tag_ids", DEFAULT_ALERT_TAG_IDS))
+    if alert_ids is None:
+        raise ValueError("[incident] alert_tag_ids는 0 이상 정수 목록이어야 합니다 (예: [0, 4, 16, 19])")
     mode = str(br["default_mode"])
     if mode not in MODES:
         raise ValueError(f"[bridge] default_mode는 {MODES} 중 하나여야 합니다: {mode}")
@@ -199,7 +211,7 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         geo_corners={k: (geo[f"{k}_lat"], geo[f"{k}_lon"]) for k in ("sw", "se", "nw", "ne")},
         send_fps=float(video["send_fps"]), send_width_px=int(video["send_width_px"]),
         jpeg_quality=int(video["jpeg_quality"]), max_frame_kb=int(video["max_frame_kb"]),
-        method=str(inc.get("method", "border")), min_slot_px=float(inc["min_slot_px"]), slot_margin_px=float(inc["slot_margin_px"]),
+        method=method, min_slot_px=float(inc["min_slot_px"]), slot_margin_px=float(inc["slot_margin_px"]),
         still_s=float(inc["still_s"]), still_cm=float(inc["still_cm"]), crop_width_px=int(inc["crop_width_px"]),
         report_cooldown_s=float(inc["report_cooldown_s"]), same_place_m=float(inc["same_place_m"]),
         max_photo_kb=int(inc["max_photo_kb"]), detect=bool(inc.get("detect", False)),
@@ -235,7 +247,21 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         photo_search_period_s=float(br["photo_search_period_s"]),
         slots=tuple(slots), source=path, ugv=_ugv(raw.get("ugv")),
         inspect=_inspect(raw.get("inspect")), demo_photos=_demo_photos(raw.get("demo_photos", [])),
+        alert_tag_ids=alert_ids,
     )
+
+
+def parse_alert_tag_ids(v) -> tuple[int, ...] | None:
+    """경보 태그 번호 목록 (설정 파일·서버 incident_mode 메시지 공통). 0 이상 정수 목록이 아니면 None. 중복은 뺀다."""
+    if not isinstance(v, (list, tuple)):
+        return None
+    out = []
+    for i in v:
+        if isinstance(i, bool) or not isinstance(i, int) or i < 0:
+            return None
+        if i not in out:
+            out.append(i)
+    return tuple(out)
 
 
 def _inspect(d: dict | None) -> InspectConfig:

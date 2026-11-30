@@ -1,4 +1,4 @@
-# 앱 ⇄ 중계 서버 API 명세 (초안 v0.9)
+# 앱 ⇄ 중계 서버 API 명세 (초안 v0.10)
 
 > 상태: **초안**. 2단계(2026-11-21~)부터 조원 위치 인식 코드는 우리 프로젝트 `vision/`에 병합되어 이 명세를 따른다.
 > 전체 흐름: XIAO 카메라 →(Wi-Fi 영상)→ `vision/` 연결 프로그램 →(7·8·9장)→ 중계 서버(노트북) →(3·10장)→ 앱
@@ -62,7 +62,7 @@
 - `backend`: `mock`(Unity 없는 가짜 드론) · `sim`(시뮬레이터) · `real`(실제 드론). 화면 표시용이다.
 - `vision_modes` (v0.7): 앱에서 고를 수 있는 위치 추적 카메라 모드 (11장). 앱은 이 목록으로 전환 버튼을 만든다.
 - `photo_slots` (v0.7): 사건 사진 슬롯 S1~S4 (`config/settings.toml`의 `[[photo_slots]]`). 앱은 지도에 표시하고, 누르면 그 `center_cm`을 출동 목표로 놓는다(9장 슬롯 촬영).
-  **(v0.9) `[incident] method`가 `slot`이 아니면(기본 `border`, 14장) 빈 목록 `[]`을 보낸다** → 앱은 슬롯을 그리지 않는다.
+  ~~(v0.9) slot이 아니면 빈 목록~~ → **(v0.10) 항상 전체 목록을 보낸다.** 앱은 사건 경보 모드가 `slot`일 때만 그린다(15장).
 - `geo`: 지도 이미지 **네 모서리**의 위도·경도 (`config/settings.toml`의 `[geo]`).
   - `sw`/`se`/`nw`/`ne`는 **이미지 기준** 왼쪽아래/오른쪽아래/왼쪽위/오른쪽위이며 실제 방위가 아니다.
   - 지도가 회전되어 있을 수 있으므로 두 모서리만으로 보간하지 않는다(이전 지도에서는 최대 약 380m 틀렸다). **반드시 네 모서리 쌍선형 보간**을 쓴다.
@@ -128,6 +128,7 @@
 | `UGV_LOST` | (v0.8, warn) 따라가는 중 차를 `[follow] coast_s` 동안 못 봐서 멈추고 호버링 |
 | `FOLLOW_EDGE` | (v0.8, warn) 따라가다 지도 경계·비행 반경·금지 구역에 닿아 그 방향 속도를 0으로 함 (따라가기는 계속) |
 | `PHOTO_FOUND` · `PHOTO_LOST` · `PHOTO_CAPTURE_FAILED` · `INSPECT_TIMEOUT` · `INSPECT_DONE` · `DETECT_DONE` · `DETECT_FAILED` | (v0.9) 검은 테두리 사진 확인·LLM 판별 (14.4) |
+| `TAG_ALERT` | (v0.10, warn) mode 3 경보 태그 인식 — 멈추고 호버링 (15.3) |
 | `INCIDENT_NEW` | 새 사건 사진이 보고됨 (3.5의 `incident` 메시지와 함께 보낸다. 앱은 `incident`를 처리하면 이 event는 무시해도 된다) |
 
 ### 3.5 `incident` — 새 사건 보고 (v0.7)
@@ -168,6 +169,7 @@
 | `detection_status` | (v0.9) `off`(판별 안 함) · `pending`(LLM 판별 중) · `done`(`detection` 있음) · `failed`(실패) |
 | `detection_error` | (v0.9) `failed`일 때 한국어 이유, 아니면 `null` |
 | `capture_id` | (v0.9) 서버가 요청한 촬영(14.3)이면 그 id, 아니면 `null` |
+| `tag_id` | (v0.10) mode 3(`method: "tag"`) 경보 태그 번호, 아니면 `null` (15장) |
 
 `detection`이 있을 때 (조원 코드 `LLM_detects/schema.py`의 `Detection`과 같음):
 ```json
@@ -199,6 +201,7 @@
 | `land` | — | 그 자리에 착륙 |
 | `return_home` | — | `home`으로 이동한 뒤 착륙 |
 | `set_vision_mode` | `mode`: `esp32` / `tt_down` | (v0.7) 위치 추적 카메라 전환 (11장). `idle`·`hovering`일 때만, 아니면 `BUSY`. 목록에 없는 값이면 `BAD_REQUEST` |
+| `set_incident_mode` | `mode`: `border` / `slot` / `tag` | (v0.10) 사건 경보 모드 전환 (15장). `idle`·`hovering`일 때만, 아니면 `BUSY` |
 | `follow_start` | — | (v0.8) 드론이 차 뒤를 따라 난다 (13.5). 비행 중(`hovering`)이고 드론 카메라가 차 태그를 `[follow] start_max_age_s` 안에 봤을 때만. 멈춤은 `stop` |
 | `emergency` | `confirm: true` | **모터 즉시 정지(추락)**. 앱에서 한 번 더 확인한 경우에만 보낸다 |
 
@@ -339,7 +342,8 @@
 | `photo_jpeg_b64` | ✅ | 잘라낸 사진을 JPEG로 만들어 base64로 바꾼 문자열. 최대 `[incident] max_photo_kb` KB(디코딩 후) |
 | `ts` | | 찍은 시각 (유닉스 초). 없으면 서버가 받은 시각 |
 | `mode` | | 찍은 카메라 모드 `esp32` / `tt_down` (11장). 성능 비교용으로 앱에 그대로 전달 |
-| `method` | | `border`(v0.9, 검은 테두리 사진 확인, 14장) / `slot`(슬롯 촬영) / `photo_finder`(조원 사진 찾기) |
+| `method` | | `border`(v0.9, 검은 테두리 사진 확인, 14장) / `slot`(슬롯 촬영) / `tag`(v0.10, 경보 태그, 15장) / `photo_finder`(조원 사진 찾기) |
+| `tag_id` | | (v0.10) `method: "tag"`일 때 필수: 본 경보 태그 번호 (`[incident] alert_tag_ids` 안) |
 | `capture_id` | | (v0.9) 서버의 촬영 요청(14.3) id 문자열. 있으면 중복 판정을 하지 않는다 |
 | `slot` | | 1~4. 모르면 생략 또는 `null` |
 | `place` | | 장소 설명 문자열 (예: `S4`, `S1 교육지원동 (W8)`) |
@@ -575,6 +579,38 @@ S1~S4 슬롯 촬영(9장)을 대신한다(`[incident] method = "border"`). 설�
   호출마다 비용을 `server/logs/llm_spend.csv`에 적고, 합계가 `[incident] llm_stop_at_usd`에 닿으면 더 부르지 않는다(`DETECT_FAILED`).
   `detect_backend = "fake"`는 API 없이 정해진 가짜 결과(시험·시연용, `model: "fake"`).
 
+## 15. 사건 경보 모드 3가지 — 앱 설정에서 선택 (v0.10, 2026-11-30)
+| 앱 표시 | `mode` 값 | 동작 | LLM |
+|---|---|---|---|
+| mode 1 검은 테두리 사진 | `border` | 출동 중 검은 테두리 사진을 보면 멈춰 정렬·촬영 (14장) | ✅ (`[incident] detect`) |
+| mode 2 S1~S4 슬롯 | `slot` | 슬롯 S1~S4 위에서 호버링하면 슬롯 영역을 잘라 경보 (9장) | ❌ |
+| mode 3 경보 태그 | `tag` | 지도 태그 중 `[incident] alert_tag_ids`(기본 0·4·16·19)를 보면 **멈추고 호버링** + 경보 | ❌ |
+- 서버를 켰을 때의 모드 = `[incident] method`. 서버 메모리에만 둔다(다시 켜면 설정값).
+- LLM은 mode 1 사진에만 쓴다(사용자 결정). mode 2·3 사건은 `detection_status: "off"`.
+
+### 15.1 앱 ⇄ 서버
+- `config`에 추가: `"incident_modes": ["border", "slot", "tag"]`, `"alert_tags": [{"id": 0, "x_cm": 20.8, "y_cm": 241.4}, ...]`(지도 태그 위치, 모르면 `x_cm`·`y_cm` null). `photo_slots`는 항상 전체.
+- `state`에 추가: `"incident_mode": "border"`.
+- 명령 `{"type":"cmd","id":"c-9","cmd":"set_incident_mode","mode":"tag"}`:
+  - 착지(`idle`)·호버링(`hovering`)·비상정지 후 바닥에서만. 아니면 `BUSY`("착지 상태나 호버링 중에만 경보 모드를 바꿀 수 있습니다"). 목록에 없는 값이면 `BAD_REQUEST`.
+  - 바꾸면: mode 1 감지 켜짐(14.3 armed)을 끄고, 연결 프로그램에 알린다. **다른 모드로 바뀔 때만** mode 3 '이미 알린 태그' 기록을 비운다(같은 모드를 다시 고르면 그대로 — 서버·vision 같은 규칙).
+- 앱 화면: 설정에서 세 모드 중 하나를 고른다(현재 값 = `state.incident_mode`). 지도에는 mode 2면 슬롯, mode 3이면 경보 태그를 표시한다.
+
+### 15.2 서버 → 연결 프로그램
+- `ws /vision/video` 텍스트 `{"type": "incident_mode", "mode": "tag", "alert_tag_ids": [0, 4, 16, 19]}` — 연결 직후 1회, 바뀔 때마다.
+- 연결 프로그램은 다음 장부터 그 모드의 보고만 한다: `border` = 14장(`photo_rel`·`photo_capture`), `slot` = 9장 슬롯 촬영, `tag` = 아래.
+
+### 15.3 mode 3: 경보 태그
+- **연결 프로그램:** 화면 **전체**에서 찾은 태그(위치 계산용 가운데 영역 제한 `tt_tag_roi`와 무관) 중 `alert_tag_ids`가 있으면 9.1 `POST /vision/incident`:
+  `{"method": "tag", "tag_id": 4, "photo_jpeg_b64": <그 장 전체(앱 영상과 같은 방향)>, "x_m"/"y_m": 태그의 지도 위치, "drone": ..., "mode": ..., "ts": ...}`.
+  같은 태그는 `[incident] report_cooldown_s`에 한 번만 보낸다.
+- **서버:**
+  - 지금 모드가 `tag`가 아니거나 `tag_id`가 `alert_tag_ids`에 없으면 저장·알림 없이 `{"ok": true, "ignored": "MODE"}` / `BAD_REQUEST`.
+  - 그 태그를 이미 알렸으면(서버를 켠 뒤 한 번만, 다른 모드를 거쳐 돌아오면 초기화) `{"ok": true, "id": <처음 사건 id>, "duplicate": true}`.
+  - 처음이면 사건 저장·`incident` 전송 + event `TAG_ALERT`(warn, "경보 태그 n번 인식: …"). 드론이 비행 중이고 mode가 `moving`·`returning`·`following`이면
+    **진행 중 미션을 취소하고 호버링**한다(`hovering`이면 그대로). 이륙·정렬(`taking_off`)·착륙·비상정지·사진 확인(`inspecting`) 중에는 멈추지 않고 알리기만 한다.
+  - 다음 명령(출동·귀환 등)은 사용자가 내린다. 이미 알린 태그는 다시 멈추게 하지 않는다.
+
 ## 변경 기록
 | 버전 | 날짜 | 내용 |
 |---|---|---|
@@ -587,3 +623,4 @@ S1~S4 슬롯 촬영(9장)을 대신한다(`[incident] method = "border"`). 설�
 | 0.7 | 2026-11-21 | (2026-11-25 추가, 메시지 형식 변화 없음: 초기 정렬 event `ALIGN_START`·`ALIGN_DONE`·`ALIGN_FAILED`·`ALIGN_SKIPPED`, 정렬 중 `taking_off`. real은 이동 전 목표 쪽으로 기수를 돌림 — 서버 내부 동작) 2단계 병합: `/vision/pose`에 `z_m`(표시용) 추가, 조원 yaw 기준 변환 명시. 사건 보고 `POST /vision/incident`(9장), 앱 메시지 `incident`·`incidents`(3.5·3.6), event `INCIDENT_NEW`, 사건 사진 `GET /incidents/{id}/photo.jpg`. 실시간 영상: 입력 `ws /vision/video`(8장), 앱 `ws /ws/video`(10.2). AI 판별은 꺼 둠(`detection: null`). 위치 추적 모드 `esp32`(XIAO 컬러)/`tt_down`(TT 하단 흑백 320×240) 전환: `cmd set_vision_mode`, `state.vision`, `config.vision_modes`, 서버↔연결 프로그램 `vision_mode`/`bridge_status`, `WRONG_MODE`(11장). 사건 보고 기본 = 슬롯 촬영(`config.photo_slots`, 9장). 시험용 합성 카메라와 `GET /sim/truth`(12장). 구현 후 보완: 모듈별 yaw 기준, 슬롯 촬영은 측정 자세만, 서버 사건 검사·위경도 채움·모드별 중복 판정, 영상 앱 5초 정지 시 끊음, 사진 404 `NOT_FOUND`, 비상정지 후 바닥에서도 모드 전환, 카메라 명령 실패는 `CMD_FAILED`, 앱 사건 키 `id@ts` |
 | 0.8 | 2026-11-25 | 차(UGV, 미니 경찰차) 제어(13장): 서버가 조원 PWA와 같은 BLE 명령으로 차에 연결(`[car]`, `--car ble/mock/off`). `config.car`, `state.car`, 명령 `car_route`·`car_stop`·`car_estop`·`car_clear_estop`, 조이스틱 `car_drive`(응답 없음), 차 위치 = 드론 인식(`POST /vision/ugv`) + 엔코더, 오류 `CAR_*`, 이벤트 `CAR_*`, `/sim/truth`에 `ugv`. (추가) 드론 차 따라가기(13.5): `cmd follow_start`, `mode` `following`, 입력 `POST /vision/ugv_rel`, 오류 `NOT_FLYING`·`UGV_NOT_SEEN`, 이벤트 `FOLLOW_START`·`UGV_LOST`·`FOLLOW_EDGE`. (추가 2026-11-30) 위치 튐 거르기 `/vision/pose` 응답 `ignored: JUMP`(7.3), 차 출발 지점 기준점 `CAR_START_POSITION`·`CAR_START_SKIPPED`(13장) |
 | 0.9 | 2026-11-30 | 검은 테두리 사진 확인 + LLM 판별(14장): 슬롯 촬영 대신 `[incident] method = "border"`(`config.photo_slots` = `[]`). 입력 `POST /vision/photo_rel`, 서버 → vision `photo_capture`, 사건 `method` `border`·`capture_id`·`detection_status`·`detection_error`, 앱 메시지 `incident_update`, `mode` `inspecting`, event `PHOTO_FOUND`·`PHOTO_LOST`·`INSPECT_TIMEOUT`·`PHOTO_CAPTURE_FAILED`·`INSPECT_DONE`·`DETECT_DONE`·`DETECT_FAILED`. AI 판별 켬(조원 OpenAI 코드) |
+| 0.10 | 2026-11-30 | 사건 경보 모드 3가지를 앱 설정에서 선택(15장): `border`(mode 1, LLM) / `slot`(mode 2) / `tag`(mode 3, 지도 태그 `alert_tag_ids` 인식 시 멈춤·경보). `cmd set_incident_mode`, `state.incident_mode`, `config.incident_modes`·`alert_tags`, `config.photo_slots` 항상 전체, 서버 → vision `incident_mode`, 사건 `method` `tag`·`tag_id`, event `TAG_ALERT`. LLM은 mode 1만 |

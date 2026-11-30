@@ -2,7 +2,8 @@
 
 - HttpSender : POST /vision/pose(명세 7장), /vision/incident(9장), /vision/ugv·ugv_rel(13장), /vision/photo_rel(14장). 별도 스레드 — 서버가 느리거나 꺼져도 처리가 멈추지 않는다.
                위치는 '보낼 것 중 가장 최근 하나'만 남기고, 사건은 순서대로 보낸다.
-- VideoLink  : ws /vision/video (8장). 끊기면 다시 연결. 서버의 vision_mode·drone_state·photo_capture(14.3)를 받아 콜백,
+- VideoLink  : ws /vision/video (8장). 끊기면 다시 연결. 서버의 vision_mode·drone_state·photo_capture(14.3)·
+               incident_mode(15.2)를 받아 콜백,
                bridge_status를 보낸다.
 - dry_run    : 아무것도 보내지 않고 보낼 내용을 출력한다.
 """
@@ -179,11 +180,12 @@ class VideoLink:
     """ws /vision/video. on_mode(mode) 콜백. send_jpeg(bytes), send_status(dict)."""
 
     def __init__(self, server_url: str, on_mode, status_fn, dry_run: bool = False, retry_s: float = 2.0,
-                 on_drone_state=None, on_capture=None):
+                 on_drone_state=None, on_capture=None, on_incident_mode=None):
         self.url = ws_url(server_url, "/vision/video")
         self.on_mode, self.status_fn, self.dry, self.retry_s = on_mode, status_fn, dry_run, retry_s
         self.on_drone_state = on_drone_state  # 서버가 0.1초마다 보내는 드론 자세·높이 (8장 drone_state)
         self.on_capture = on_capture          # (v0.9) 서버 촬영 요청 photo_capture의 id (14.3)
+        self.on_incident_mode = on_incident_mode  # (v0.10) 사건 경보 모드 (mode, alert_tag_ids) (15.2)
         self._ws = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -267,6 +269,9 @@ class VideoLink:
                 self.on_capture(msg.get("id"))
             else:
                 log.warning("서버가 촬영 요청(photo_capture)을 보냈지만 사진 확인이 꺼져 있습니다 ([incident] method·[inspect] enabled)")
+        elif isinstance(msg, dict) and msg.get("type") == "incident_mode":
+            if self.on_incident_mode is not None:
+                self.on_incident_mode(msg.get("mode"), msg.get("alert_tag_ids"))
         else:
             log.debug("서버 메시지 무시: %s", msg)
 

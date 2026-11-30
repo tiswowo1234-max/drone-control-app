@@ -58,10 +58,10 @@ def vision_settings(settings, **kw):
 # ================================================================ 설정
 
 def recv_bridge(ws):
-    """연결 프로그램 쪽 수신: 주기적인 drone_state(자세·높이)는 건너뛰고 다음 메시지."""
+    """연결 프로그램 쪽 수신: 주기적인 drone_state(자세·높이)와 연결 직후 incident_mode(v0.10, test_modes.py에서 시험)는 건너뛰고 다음 메시지."""
     while True:
         m = json.loads(ws.receive_text())
-        if m.get("type") != "drone_state":
+        if m.get("type") not in ("drone_state", "incident_mode"):
             return m
 
 
@@ -328,7 +328,7 @@ def test_incident_flow_to_app_and_photo(settings):
                      "pos": {"x_cm": 46.8, "y_cm": 89.1}, "geo": {"lat": 36.0035640, "lon": 127.001872},
                      "drone_pos": {"x_cm": 44.1, "y_cm": 83.1, "z_cm": 79}, "photo_url": "/incidents/inc-1/photo.jpg",
                      "mode": "tt_down", "method": "slot", "detection": None,
-                     "detection_status": "off", "detection_error": None, "capture_id": None}
+                     "detection_status": "off", "detection_error": None, "capture_id": None, "tag_id": None}
         ev = recv_until(ws, "event")
         assert ev["code"] == "INCIDENT_NEW" and "S4" in ev["message"]
         p = client.get("/incidents/inc-1/photo.jpg")
@@ -469,7 +469,7 @@ def test_second_bridge_replaces_first(settings):
             with client.websocket_connect("/vision/video") as b2:
                 assert recv_bridge(b2)["type"] == "vision_mode"
                 msg = b1.receive()     # 이전 연결은 서버가 닫는다 (그 전에 온 drone_state는 건너뜀)
-                while msg["type"] == "websocket.send" and '"drone_state"' in (msg.get("text") or ""):
+                while msg["type"] == "websocket.send" and any(k in (msg.get("text") or "") for k in ('"drone_state"', '"incident_mode"')):
                     msg = b1.receive()
                 assert msg["type"] == "websocket.close"
                 assert link.bridge is not None and link.bridge_mode is None
@@ -658,7 +658,7 @@ def test_sim_truth_from_simulator_state():
 def test_health_has_v07_fields(settings):
     with TestClient(create_app(settings, MockBackend(settings))) as client:
         h = client.get("/").json()
-        assert h["api_version"] == "0.9"
+        assert h["api_version"] == "0.10"
         assert h["vision_link"]["mode"] == "tt_down" and h["vision_link"]["bridge_connected"] is False
         assert h["vision_link"]["video"] == {"last_frame_age_s": None, "viewers": 0, "frames_received": 0,
                                              "frames_dropped": 0, "stale_s": 2.0}

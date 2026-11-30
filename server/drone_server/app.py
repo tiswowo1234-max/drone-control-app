@@ -11,6 +11,7 @@
   POST /vision/ugv         vision/ → 드론이 인식한 UGV(차) 지도 위치 (13장)
   POST /vision/ugv_rel     vision/ → 드론 기준 UGV 상대 위치 (13.5, 따라가기용)
   POST /vision/photo_rel   vision/ → 드론 기준 검은 테두리 사진 위치 (14.2, 사진 확인용)
+  사건 경보 모드 3가지(border/slot/tag)는 cmd set_incident_mode로 바꾼다 (15장)
 """
 from __future__ import annotations
 
@@ -32,7 +33,8 @@ from .car import CAR_COMMANDS, CarController, CarLink
 from .controller import Controller, PhotoRel, make_ack, make_event
 from .detector import DetectError, detection_summary, make_detector
 from .incidents import IncidentError, IncidentStore
-from .settings import VISION_MODES, Settings
+from .settings import INCIDENT_MODES, VISION_MODES, Settings
+from .tags import load_tags
 from .vision_link import VisionLink
 
 log = logging.getLogger("drone_server.app")
@@ -40,6 +42,16 @@ log = logging.getLogger("drone_server.app")
 SEND_TIMEOUT_S = 2.0
 RECONNECT_PERIOD_S = 2.0
 SHUTDOWN_STEP_TIMEOUT_S = 1.0
+
+
+def alert_tags_json(s: Settings) -> list[dict]:
+    """config.alert_tags: mode 3 경보 태그와 지도 위치 (태그 지도에 없으면 위치 null)."""
+    pos = {t.id: t for t in load_tags(s)}
+    out = []
+    for i in s.incident.alert_tag_ids:
+        t = pos.get(i)
+        out.append({"id": i, "x_cm": round(t.x_cm, 1) if t else None, "y_cm": round(t.y_cm, 1) if t else None})
+    return out
 
 
 def make_config_message(s: Settings, backend_name: str, car: CarController | None = None) -> dict:
@@ -61,8 +73,10 @@ def make_config_message(s: Settings, backend_name: str, car: CarController | Non
         "geo": s.geo,
         "backend": backend_name,
         "vision_modes": list(VISION_MODES),
-        # (v0.9) 슬롯 촬영을 쓰지 않으면(기본 border) 앱에 슬롯을 보내지 않는다 → 지도에 S1~S4가 안 보인다
-        "photo_slots": [p.to_json() for p in s.photo_slots] if s.incident.method == "slot" else [],
+        # (v0.10) 항상 전체를 보내고, 앱이 사건 경보 모드가 slot일 때만 그린다 (15장)
+        "photo_slots": [p.to_json() for p in s.photo_slots],
+        "incident_modes": list(INCIDENT_MODES),
+        "alert_tags": alert_tags_json(s),
         "car": car.config_json() if car is not None else None,   # (v0.8) 차 제어. 없으면 null
     }
 
@@ -285,6 +299,15 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             body = await request.json()
         except ValueError:
             return vision_error("BAD_REQUEST", "JSON 형식이 아닙니다")
+        if isinstance(body, dict) and body.get("method") == "tag":
+            # mode 3 경보 태그 (15.3): 지금 모드가 tag일 때만, 경보 태그 번호만, 같은 태그는 한 번만
+            if ctrl.incident_mode != "tag":
+                return {"ok": True, "ignored": "MODE"}
+            tid = body.get("tag_id")
+            if isinstance(tid, bool) or not isinstance(tid, int) or tid not in settings.incident.alert_tag_ids:
+                return vision_error("BAD_REQUEST", f"tag_id는 경보 태그 {list(settings.incident.alert_tag_ids)} 중 하나여야 합니다")
+            if tid in ctrl.alerted_tags:
+                return {"ok": True, "id": ctrl.alerted_tags[tid], "duplicate": True}
         if isinstance(body, dict) and isinstance(body.get("capture_id"), str) and \
                 (body.get("x_m") is None or body.get("y_m") is None):
             # 사진 확인 촬영인데 그 장에서 위치를 못 잼(낮아서 바닥 태그 안 보임) → 정렬 중 마지막으로 잰 사진 위치,
@@ -301,10 +324,15 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             return vision_error(e.code, e.message)
         if duplicate:
             return {"ok": True, "id": inc.id, "duplicate": True}
-        log.info("incident %s slot=%s mode=%s method=%s capture=%s (%d bytes)", inc.id, inc.slot, inc.mode,
-                 inc.data["method"], inc.data["capture_id"], len(inc.photo))
+        log.info("incident %s slot=%s mode=%s method=%s capture=%s tag=%s (%d bytes)", inc.id, inc.slot, inc.mode,
+                 inc.data["method"], inc.data["capture_id"], inc.data["tag_id"], len(inc.photo))
         ctrl.on_incident(inc.data["capture_id"])
-        if inc.data["place"]:
+        tag_id = inc.data["tag_id"] if inc.data["method"] == "tag" else None
+        if tag_id is not None:
+            ctrl.alerted_tags[tag_id] = inc.id
+        if tag_id is not None:
+            where = f"경보 태그 {tag_id}번"
+        elif inc.data["place"]:
             where = inc.data["place"]
         elif inc.slot:
             where = f"슬롯 S{inc.slot}"
@@ -312,12 +340,18 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             where = f"지도 ({inc.pos_cm[0]:.0f}, {inc.pos_cm[1]:.0f}) cm"
         else:
             where = "위치 미상"
-        if detector is not None and inc.data["detection"] is None:
+        # LLM 판별은 mode 1(검은 테두리 사진)만 (2026-11-30 사용자 결정)
+        if detector is not None and inc.data["detection"] is None and inc.data["method"] == "border":
             incidents.set_detection(inc.id, "pending")
 
         async def announce() -> None:
             await hub.broadcast({"type": "incident", "incident": dict(inc.data)})
             await hub.broadcast(make_event("warn", "INCIDENT_NEW", f"새 사건 사진: {where}"))
+            if tag_id is not None:
+                stopped = await ctrl.on_tag_alert(tag_id)
+                await hub.broadcast(make_event(
+                    "warn", "TAG_ALERT",
+                    f"경보 태그 {tag_id}번 인식" + (": 멈추고 제자리에 떠 있습니다" if stopped else "")))
         spawn(announce())
         if detector is not None and inc.data["detection_status"] == "pending":
             spawn(run_detection(inc.id, inc.photo, dict(inc.data)))

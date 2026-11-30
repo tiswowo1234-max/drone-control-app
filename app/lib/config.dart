@@ -20,6 +20,8 @@ class AppConfig {
     this.visionModes = const [],
     this.photoSlots = const [],
     this.car,
+    this.incidentModes = kDefaultIncidentModes,
+    this.alertTags = const [],
   });
 
   /// 바닥 지도의 실제 가로 길이 (cm)
@@ -47,8 +49,15 @@ class AppConfig {
   final List<String> visionModes;
 
   /// 사건 사진 슬롯 S1~S4 (docs/api.md v0.7 3.1·9장).
-  /// (v0.9) 검은 테두리 사진 방식(기본)이면 서버가 빈 목록을 보낸다 → 지도에 슬롯을 그리지 않는다.
+  /// (v0.10) 서버는 항상 전체 목록을 보낸다. 지도에는 사건 경보 모드가 `slot`일 때만 그린다(15장).
+  /// (v0.9 서버는 슬롯 방식이 아니면 빈 목록을 보냈다.)
   final List<PhotoSlot> photoSlots;
+
+  /// (v0.10 15장) 앱 설정에서 고를 수 있는 사건 경보 모드. 서버가 안 보내면 [kDefaultIncidentModes].
+  final List<String> incidentModes;
+
+  /// (v0.10 15.3) mode 3 경보 태그 번호와 지도 위치. 이전 서버면 빈 목록.
+  final List<AlertTag> alertTags;
 
   /// 차(UGV) 제어 설정 (v0.8 13장). null이면 서버에 차 기능이 없음 → 차 버튼을 숨긴다.
   final CarConfig? car;
@@ -144,7 +153,40 @@ class AppConfig {
           if (p is Map) PhotoSlot.fromJson(p.cast<String, dynamic>()),
       ].whereType<PhotoSlot>().toList(),
       car: CarConfig.fromJson(j['car']),
+      incidentModes: () {
+        final modes = [
+          for (final m in (j['incident_modes'] is List ? j['incident_modes'] : []))
+            if (m is String) m,
+        ];
+        return modes.isEmpty ? f.incidentModes : modes;
+      }(),
+      alertTags: [
+        for (final t in (j['alert_tags'] is List ? j['alert_tags'] : []))
+          if (t is Map) AlertTag.fromJson(t.cast<String, dynamic>()),
+      ].whereType<AlertTag>().toList(),
     );
+  }
+}
+
+/// 사건 경보 모드 기본 목록 (docs/api.md v0.10 15장). mode 1·2·3 순서.
+const kDefaultIncidentModes = ['border', 'slot', 'tag'];
+
+/// mode 3 경보 태그 하나 (docs/api.md v0.10 15.1 `config.alert_tags`)
+class AlertTag {
+  const AlertTag({required this.id, this.pos});
+
+  /// AprilTag 번호 (예: 0, 4, 16, 19)
+  final int id;
+
+  /// 지도 위치 (cm). 태그 지도에 없으면 null → 지도에 그리지 않는다.
+  final Offset? pos;
+
+  /// 번호가 없으면 null
+  static AlertTag? fromJson(Map<String, dynamic> j) {
+    final id = j['id'];
+    if (id is! num) return null;
+    final x = _num(j['x_cm']), y = _num(j['y_cm']);
+    return AlertTag(id: id.toInt(), pos: (x == null || y == null) ? null : Offset(x, y));
   }
 }
 

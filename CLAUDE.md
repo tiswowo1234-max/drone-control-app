@@ -1,6 +1,7 @@
 # 프로젝트: 캠퍼스 경비원 보조 드론 — 앱 · 중계 서버 · 위치 인식
 
 > **새 세션·새 작업자는 이 파일 → [docs/dev-guide.md](docs/dev-guide.md)(구조·확장 지점) 순서로 읽는다.**
+> **사건 경보 모드(사진 확인·LLM·경보 태그) 실물 시험 담당은 [docs/handover-incident-modes.md](docs/handover-incident-modes.md)를 먼저 읽는다** (2026-11-30).
 > 결정의 근거·수치·경위는 [docs/decisions.md](docs/decisions.md)(날짜순 전체 기록)에 있고, 이 파일에는 지금 유효한 것만 둔다.
 
 ## 배경
@@ -17,13 +18,14 @@
 | 2단계 | 조원 위치 인식 코드 병합: 카메라 → `vision/` → 서버 → 앱 | 구현 완료. 실물 조정 중(아래 "실물 미확인") |
 | **3단계 (진행 중)** | **① UGV 추종 병합** — 드론이 지상 로봇(UGV)을 따라감 (UGV 담당 조원) | 방식 결정(드론 하단 카메라가 UGV 태그를 봄). UGV 인식(1단계)·차 BLE 제어(API v0.8 13장)·**드론 차 따라가기(13.5, `follow_start`, `rc`)** 구현, 모두 실물 미시험 |
 | | **② 시뮬레이터 + 앱 통합** — 앱 자체를 Unity 시뮬레이터와 합침 (시뮬레이터 담당 조원) | 시작 전. 방식 미정. 현황·선택지: dev-guide 9장 |
+| 추가 (11-30) | **사건 경보 모드 3가지 (앱 설정)** — mode 1 검은 테두리(LLM) / mode 2 S1~S4 / mode 3 경보 태그 (API v0.10, 15장) | 구현·통합 시험(가짜) 완료, 브랜치 `feat/photo-inspect`. 실물 미시험 |
 | 추가 (11-30) | **검은 테두리 사진 확인 + AI(LLM) 판별** — 출동 중 사진을 보면 멈춰 정렬·촬영·판별 (API v0.9, 14장) | 구현·통합 시험(가짜) 완료, 브랜치 `feat/photo-inspect`(main 미병합). 실물·실제 LLM 미시험 |
 
 3단계 작업자에게:
 - UGV: 위치 출처·추종 모양·차 연결 방식은 **정해졌다**(decisions.md 2026-11-25 세 줄). 앱·시뮬레이터 통합 형태는 아직 미정.
   조원 코드를 보고 2~3가지 선택지를 비교해 추천하고, 사용자 확인을 받은 뒤 시작한다.
 - 결정은 `docs/decisions.md` 맨 위에 기록한다.
-- 앱 ⇄ 서버 메시지를 바꾸면 `docs/api.md` 버전을 올리고(지금 v0.9, 다음은 v0.10) 서버·앱·테스트를 함께 고친다.
+- 앱 ⇄ 서버 메시지를 바꾸면 `docs/api.md` 버전을 올리고(지금 v0.10, 다음은 v0.11) 서버·앱·테스트를 함께 고친다.
 - 기존 안전장치(아래)는 새 기능에서도 유지한다. 특히 서버 최종 검사, 앱 끊김 자동 착륙, stop/land/emergency 우선 처리다.
   추종·새 비행 동작은 컨트롤러의 "미션" 하나로 만들면 이것을 그대로 물려받는다(dev-guide 4.2).
 
@@ -40,7 +42,7 @@
 | `vision/` | 위치 인식 연결 프로그램 + 조원 코드 사본(`vision/teammate/`, 출처 `SOURCE.md`) | `vision/README.md` |
 | `app/` | Flutter 앱 (서버 API에만 의존, 위치 계산 안 함) | `app/README.md` |
 | `config/settings.toml` | **조정 가능한 모든 숫자** (서버·연결 프로그램 공통, 앱은 `config` 메시지로 받음) | 파일 안 주석 |
-| `docs/` | `api.md`(명세 v0.9, 기준 문서) · `dev-guide.md` · `progress.md` · `decisions.md` · `teammate/interface.md`(1단계 조원용, 일부 오래됨) | |
+| `docs/` | `api.md`(명세 v0.10, 기준 문서) · `dev-guide.md` · `progress.md` · `decisions.md` · `teammate/interface.md`(1단계 조원용, 일부 오래됨) | |
 | `map/`, `tools/` | 바닥 인쇄 지도 원본(2.5m×2.5m EPS/PDF), 지도 이미지·위경도 정합 스크립트 | |
 | `start_real_drone.bat` / `start_demo_no_drone.bat` | 간편 실행(실제 드론 / 드론 없이 합성 카메라). Mac은 같은 이름의 `.command`(2026-11-26) | `README.md` |
 
@@ -71,11 +73,13 @@
 - **카메라 2종을 앱에서 전환한다(동시 사용 안 함):**
   - `tt_down`: TT 하단 카메라, AprilTag만으로 위치를 계산한다.
   - `esp32`: XIAO 컬러 카메라, 지도 색 정합 + AprilTag로 위치를 계산한다. 아직 실물 미시험이다.
-- **사건 사진 (2026-11-30~, `[incident] method = "border"`, api.md 14장):**
+- **사건 경보 모드 (2026-11-30~, api.md 15장):** 앱 설정에서 고름(착지·호버링 중에만, 서버 메모리, 시작값 `[incident] method`).
+  mode 1 `border`(아래, LLM) / mode 2 `slot`(S1~S4 위 호버링 → 슬롯 경보) / mode 3 `tag`(지도 태그 `alert_tag_ids` 0·4·16·19를 보면 출동·귀환·따라가기 멈춤 + 경보, 같은 태그 한 번). LLM은 mode 1만.
+- **mode 1 사건 사진 (`border`, api.md 14장):**
   - 사진 = 안쪽 13×19cm + 검은 테두리 2cm(바깥 17×23cm). 테두리로는 위아래를 모름 → **LLM이 내용으로 판단**(놓는 방향 약속 없음).
   - 감지는 출동(goto) 뒤에만, 출동당 한 장. 찾으면 mode `inspecting` → 중심·회전·30cm 하강 → 촬영 → 50cm 호버링.
   - AI(LLM) 판별 켬: 조원 OpenAI 코드(`server/drone_server/detector.py`), 키는 저장소 맨 위 `.env`(사용자가 넣어 둠, git 제외. `server/.env`가 있으면 그게 먼저), 비용 `server/logs/llm_spend.csv`.
-  - 예전 S1~S4 슬롯 촬영은 끔(설정 값은 남김).
+  - S1~S4 슬롯 촬영은 mode 2에서 쓴다.
 
 ## 안전장치 (필수, 새 기능에도 유지)
 - 지도 경계 밖·금지 구역 좌표는 앱과 서버 양쪽에서 거부한다. 서버가 최종 방어선이다.
@@ -87,7 +91,8 @@
 ## 인수인계 (2026-11-30, 사진 확인 브랜치)
 - **브랜치 `feat/photo-inspect`** (main에서 분기, 사용자 요청). 로컬 커밋 `da19ff5`(사진 확인) + 조원 `origin/fix/mac-real-drone`(63ffd55, 11-30 실물 수정: 위치 튐 거르기·차 정문 출발·대답 유실 처리)을 **병합함(11-30, push 안 함)**.
   병합 때 조원의 '대답 없는 회전은 방향 센서로 확인 후 필요할 때만 다시' 코드를 `_rotate_sync`로 빼서 사진 확인 회전(`rotate_by`)도 같이 쓰게 함.
-- **테스트 (11-30 Windows, 병합 뒤):** 서버 240 · vision 87 · 앱 93 통과, `flutter analyze` 문제 없음. 통합 시험(mock + 합성 카메라 + `detect_backend = "fake"`)으로 S4·S2(30° 기울어짐) 사진 확인 성공.
+- **테스트 (11-30 Windows, 경보 모드 3가지 뒤):** 서버 254 · vision 101 · 앱 110 통과, `flutter analyze` 문제 없음. 커밋함(push는 저장소 주인 결정).
+- **실물 시험은 다른 조원과 그 조원의 Claude가 진행한다(사용자 결정).** 순서·준비·조정 값·모르는 것: [docs/handover-incident-modes.md](docs/handover-incident-modes.md). APK는 새로 빌드해야 한다. 통합 시험(mock + 합성 카메라 + `detect_backend = "fake"`)으로 S4·S2(30° 기울어짐) 사진 확인 성공.
 - **실물 순서:** ① 키는 저장소 맨 위 `.env`에 있음(11-30) ② 사진 인쇄(바깥 17×23cm, 테두리 2cm) → 드론을 손으로 50cm에 들고 vision 창 `[사진]` 줄의 앞·오른쪽·긴 변 부호 확인(vision/README 5-2)
   ③ `[real] rc_per_cm_s`(따라가기와 같은 값) ④ 사진 근처로 출동 → 정렬·30cm·촬영 확인. 흔들리면 `[inspect] gain_per_s`·`vz_gain_per_s`를 줄인다.
 - **로그 함정:** 출력을 파일로 돌려 서버를 켜면 Windows 콘솔 인코딩(cp949) 오류로 꺼진다(기존 문제) → `PYTHONIOENCODING=utf-8`. `.bat`은 괜찮다.

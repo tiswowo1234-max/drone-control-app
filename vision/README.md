@@ -180,8 +180,8 @@ TT 하단 카메라 화면에서 **UGV 윗면에 붙인 AprilTag**를 찾아 드
 
 ## 5-2. 검은 테두리 사진 확인 (2026-11-30~, [docs/api.md](../docs/api.md) 14장, 실물 미시험)
 
-`[incident] method = "border"`(기본)이고 `[inspect] enabled = true`이면, 처리하는 장마다 바닥의 **검은 테두리 사진**
-(안쪽 13×19cm + 테두리 2cm = 바깥 17×23cm)을 찾는다. 슬롯 S1~S4 촬영(`slot`)은 이때 꺼진다. 코드: `bridge/border.py`.
+사건 경보 모드가 `border`(mode 1, 5-3)이고 `[inspect] enabled = true`이면, 처리하는 장마다 바닥의 **검은 테두리 사진**
+(안쪽 13×19cm + 테두리 2cm = 바깥 17×23cm)을 찾는다. 슬롯 S1~S4 촬영(`slot`)·경보 태그(`tag`)는 이때 꺼진다. 코드: `bridge/border.py`.
 
 - **찾는 법:** 어두운 픽셀(밝기 ≤ `max_border_gray`, 또는 주변보다 어두운 곳)의 윤곽 중 사각형을 골라
   ① 가로세로 비율 23:17(±`size_tol`의 절반)·직각 ② 크기 — TT 거리 센서 높이(없으면 위치 계산 높이)로 본 실제 크기가 ±`size_tol`
@@ -217,6 +217,35 @@ TT 하단 카메라 화면에서 **UGV 윗면에 붙인 AprilTag**를 찾아 드
   사진 없는 곳 300장 × 2모드(태그·건물·예전 슬롯 사진): 높이 기준이 있으면 오인 0. **높이 기준이 없으면** 예전 슬롯 사진(더 작은 검은 테두리)을
   사진으로 오인했다(약 7%) → 그때는 비행 고도 ±50%로만 느슨하게 거른다. 실물은 서버가 TT 거리 센서를 보내므로 높이 기준이 항상 있다.
   실물은 렌즈 왜곡·조명 반사·종이 휨이 있어 더 나쁠 것이다(카메라 보정 전).
+
+## 5-3. 사건 경보 모드 3가지 (2026-11-30~, [docs/api.md](../docs/api.md) 15장)
+
+앱 설정에서 고른 모드의 보고**만** 한다. 연결 프로그램이 직접 고르지 않는다:
+서버가 영상 통로(`ws /vision/video`)로 `{"type": "incident_mode", "mode": "tag", "alert_tag_ids": [0, 4, 16, 19]}`를
+연결 직후·바뀔 때마다 보내면 **다음 장부터** 그 모드로 바꾼다. 서버 연락 전에는 `[incident] method`를 쓴다.
+
+| 모드 | 하는 일 | 코드 |
+|---|---|---|
+| `border` (mode 1) | 검은 테두리 사진 → `POST /vision/photo_rel`, 서버 촬영 요청(`photo_capture`)에 사진 보고 (위 5-2) | `bridge/border.py` |
+| `slot` (mode 2) | 슬롯 S1~S4 위에서 호버링하면 슬롯 영역을 잘라 보고 (api.md 9장) | `bridge/slots.py` |
+| `tag` (mode 3) | 화면 **전체**에서 경보 태그(`alert_tag_ids`, 기본 0·4·16·19)를 보면 그 장 전체를 사진으로 보고 → 서버가 드론을 멈추고 앱에 경보 | `bridge/alert_tags.py` |
+
+- 모드를 바꾸면 이전 모드 상태(슬롯 쉬는 시간, 사진 추적, 알린 태그 기록)를 버린다. 같은 모드가 다시 오면(다시 연결할 때) 그대로 둔다.
+- `border`가 아닐 때 온 `photo_capture`는 무시하고 `[사진] 촬영 요청 … 무시` 경고만 남긴다.
+- mode 3 보고(`POST /vision/incident`): `method: "tag"`, `tag_id`, 사진 = 그 장 전체(앱 영상과 같은 방향, 크기 그대로),
+  `x_m`/`y_m` = 그 태그의 지도 위치(조원 `apriltag_map.json`), 드론 위치를 알면 `drone`. 같은 태그는 `[incident] report_cooldown_s`(30초)에 한 번.
+  위치 계산은 가운데 영역(`[bridge] tt_tag_roi`) 태그만 쓰지만 경보 태그는 화면 끝에 걸려도 찾는다(esp32 모드는 화면에서 직접 찾음).
+- 창 출력: `[경보 태그] 12:00:01 [tt_down] 4번 인식 → 서버에 보고 (태그 지도 위치 (244.8, 221.5) cm). 같은 태그는 30초 뒤에 다시 보고`,
+  5초마다 상태 줄 끝에 `경보모드 tag | 경보 태그 [0, 4, 16, 19] 보임 [4] (보고 1)`. 모드가 바뀌면 `사건 경보 모드 border → tag: …`.
+- 앱 영상: 경보 태그에 빨간 굵은 사각형, 왼쪽 위에 `ALERT TAG 4`(안 보이면 회색 `ALERT TAG --`).
+- 합성 카메라: `[[demo_photos]]`는 모드와 상관없이 `[inspect] enabled`면 늘 그린다(실행 중 모드를 바꿀 수 있어서). 다른 모드에서는 무시된다.
+
+**mode 3 확인 방법 (비행 없이):**
+1. `start_real_drone.bat`으로 켜고 앱 설정에서 **mode 3 경보 태그**를 고른다 → 연결 프로그램 창에 `사건 경보 모드 … → tag` 줄.
+2. 드론을 손으로 약 50cm 높이에 들고 바닥 태그 **0·4·16·19번** 중 하나 위로 가져간다(번호는 `vision/print/tag_id_map.png`).
+3. 창에 `[경보 태그] … n번 인식` 줄이 한 번 나오고, 앱에 사건 알림이 오는지 본다. 같은 태그 위에 계속 있어도 30초 동안은 다시 나오지 않는다.
+4. 다른 번호 태그 위에서는 아무것도 나오지 않아야 한다. 안 나오면 `--tag-log`로 태그를 읽는지부터 본다
+   (태그 4cm는 50cm 높이에서 화면에 약 16px라 화면 끝·흐린 장에서는 못 읽을 수 있다 — 합성 화면에서도 가끔 놓침).
 
 ## 6. 실행 옵션
 
@@ -270,7 +299,8 @@ cd C:\dev\drone-control-app\vision
 .venv\Scripts\python.exe -m pytest -s
 ```
 - `test_yaw.py` 방향 기준 / `test_slots.py` 슬롯 투영·조건·자르기·중복 / `test_bridge.py` 모드 전환·보낼 내용·위경도·오프라인 재생 /
-  `test_accuracy.py` 합성 화면 위치 오차. 고도·확대 비교표(7장)는 `-m slow -s`.
+  `test_accuracy.py` 합성 화면 위치 오차 / `test_border.py` 검은 테두리 사진 / `test_incident_modes.py` 경보 모드 3가지 전환·경보 태그.
+  고도·확대 비교표(7장)는 `-m slow -s`.
 
 ## 9. 폴더 구조
 
@@ -286,6 +316,8 @@ vision/
     server_link.py     서버 HTTP·WebSocket
     geometry.py        좌표·투영·yaw 변환
     ugv.py             UGV 태그 인식(UGV 따라가기·차 위치), 앱 영상 표시, 합성 카메라용 UGV 그리기
+    border.py          검은 테두리 사진 찾기·펴기 (mode 1)
+    alert_tags.py      경보 태그 (mode 3): 화면 전체 태그 중 alert_tag_ids, 쉬는 시간, 앱 영상 표시
   teammate/          조원 코드 사본 (SOURCE.md) — 조원 원본 폴더는 수정하지 않고, 바꾼 곳은 SOURCE.md에 적는다
   data/maps/         확장 태그 배치·지도 그림 (슬롯 보드 태그, [bridge] extra_tags = true일 때만)
   print/             인쇄용 AprilTag PDF (간단판·자르기판·슬롯 보드)와 안내도
