@@ -51,6 +51,14 @@ class VisionCfg:
     stale_s: float = 1.0          # 마지막 값을 받은 뒤 이 시간이 지나면 명령 누적 추정으로 넘어간다
     min_confidence: float = 0.0   # 이보다 낮은 confidence는 버린다 (LOW_CONFIDENCE)
     margin_m: float = 0.1         # 지도 경계 밖 이만큼까지는 받아 준다 (추정 오차 여유)
+    # 위치 튐 거르기 (2026-11-30 실물: 귀환 중 카메라 위치가 1m 넘게 튀어 드론이 엉뚱하게 계속 감)
+    jump_filter: bool = True
+    jump_tol_cm: float = 30.0       # 지금 있어야 할 위치(마지막 카메라 위치 + 보낸 이동)에서 이만큼은 허용
+    jump_drift_cm_s: float = 10.0   # + 마지막 카메라 위치 뒤 지난 시간 x 이 값 (추정이 어긋나는 만큼)
+    jump_max_cm: float = 80.0       # 허용 거리 상한
+    jump_confirm: int = 3           # 튄 위치가 연속 이만큼, 서로 jump_confirm_cm 안이면 진짜로 보고 받아들임
+    jump_confirm_cm: float = 20.0
+    jump_confirm_gap_s: float = 1.0  # 연속으로 볼 최대 간격
 
 
 @dataclass(frozen=True)
@@ -160,6 +168,12 @@ class CarCfg:
     route_start_timeout_s: float = 2.0
     mock_start_cm: tuple[float, float] = (120.0, 70.0)
     mock_start_yaw_deg: float = 0.0
+    # 드론 없이 경로 주행 (2026-11-30): 차를 출발 위치(정문)에 놓고 켜면, 서버가 처음 연결될 때 그 자리를 차 위치로 잡는다
+    start_auto: bool = False
+    start_cm: tuple[float, float] = (153.2, 70.2)
+    start_yaw_deg: float = 330.0      # 차 앞쪽이 보는 지도 방향 (위쪽 0·시계 +)
+    start_odom_tol_mm: float = 50.0   # 첫 STATUS의 엔코더 위치가 원점에서 이 안이어야 '켜진 그 자리'로 본다
+    start_anchor_max_s: float = 0.0   # 정문 기준점으로 경로를 보낼 수 있는 시간 (0 = 제한 없음)
     # 블루투스를 서버와 같은 프로세스에서 쓸지: auto(Mac만 따로) | same | separate
     # Mac은 블루투스 권한이 없으면 그 프로세스를 강제 종료하므로, 서버(드론 제어)와 분리한다 (2026-11-29)
     ble_process: str = "auto"
@@ -229,6 +243,8 @@ class TelloCfg:
     # 3번이면 7초 넘게 걸린 이동·회전을 다시 보내 두 번 실행된다(2026-11-29 실물: go 두 번, cw 163 → 326°).
     cmd_timeout_s: float = 7.0
     cmd_retries: int = 3
+    # 명령 대답이 이 시간 넘게 안 오면 기다리는 중에도 유지 신호를 보냄 (TT 15초 자동 착륙 방지). 0 = 끔
+    stuck_keepalive_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -384,8 +400,8 @@ def _photo_slots(items: list[dict[str, Any]]) -> list[PhotoSlot]:
 
 def _car(table: dict[str, Any] | None) -> CarCfg:
     c = _sub(CarCfg, table)
-    st = c.mock_start_cm
-    return replace(c, mock_start_cm=(float(st[0]), float(st[1])))
+    st, s0 = c.mock_start_cm, c.start_cm
+    return replace(c, mock_start_cm=(float(st[0]), float(st[1])), start_cm=(float(s0[0]), float(s0[1])))
 
 
 def _follow(raw: dict[str, Any]) -> FollowCfg:

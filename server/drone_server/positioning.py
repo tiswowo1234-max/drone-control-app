@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -19,6 +20,8 @@ from typing import Any, Callable
 
 from .models import Pose
 from .settings import SimCalibration
+
+log = logging.getLogger("drone_server.positioning")
 
 
 class DroneFrame:
@@ -157,9 +160,15 @@ class VisionProvider(PositionProvider):
     """
 
     def __init__(self, fallback: PositionProvider, stale_s: float = 1.0,
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None, jump: Any = None):
+        """jump: VisionCfg (위치 튐 거르기 설정). None이면 거르지 않는다."""
         self.fallback = fallback
         self.stale_s = stale_s
+        self.jump = jump if (jump is not None and getattr(jump, "jump_filter", False)) else None
+        self._cand: list[tuple[float, float, float]] = []   # 튄 위치 후보 (x, y, 받은 시각) — 연속 확인용
+        self.jumps_ignored = 0
+        self.last_reject: str | None = None
+        self._jump_log_at = -1e9
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._fix: tuple[float, float, float | None] | None = None  # (x_cm, y_cm, yaw|None)
@@ -172,6 +181,7 @@ class VisionProvider(PositionProvider):
         # 이중 가산 방지 (2026-11-25): 구간 시작 시각, 추정값을 카메라 위치로 마지막으로 맞춘 시각(clear()로 지우지 않음)
         self._move_t0: float | None = None
         self._synced_at: float | None = None
+        self._expected: tuple[float, float] | None = None
 
     @property
     def seq(self) -> int:
@@ -188,12 +198,57 @@ class VisionProvider(PositionProvider):
         with self._lock:
             return self._yaw_sample
 
+    def _jump_check(self, x_cm: float, y_cm: float, now: float) -> str | None:
+        """위치 튐이면 이유 문자열, 받아들이면 None. self._lock 안에서 부른다 (expected = 지금 있어야 할 위치).
+
+        기준 = fallback 위치 = 마지막으로 받아들인 카메라 위치 + 그 뒤 보낸 이동 명령. 여기서
+        jump_tol_cm + 지난 시간 x jump_drift_cm_s(최대 jump_max_cm)보다 멀면 튐으로 보고 무시한다.
+        단 튄 위치가 연속 jump_confirm번, 서로 jump_confirm_cm 안으로 나오면 진짜로 보고 받아들인다
+        (드론을 손으로 옮겼거나 추정이 크게 어긋난 뒤 다시 맞추기). 처음 값·clear() 뒤 첫 값은 그냥 받는다."""
+        j = self.jump
+        if j is None or self._fix_at is None:
+            self._cand.clear()
+            return None
+        exp = self._expected
+        if exp is None:
+            return None
+        allowed = min(j.jump_tol_cm + j.jump_drift_cm_s * max(0.0, now - self._fix_at), j.jump_max_cm)
+        dist = math.hypot(x_cm - exp[0], y_cm - exp[1])
+        if dist <= allowed:
+            self._cand.clear()
+            return None
+        if self._cand:
+            px, py, pt = self._cand[-1]
+            if now - pt > j.jump_confirm_gap_s or math.hypot(x_cm - px, y_cm - py) > j.jump_confirm_cm:
+                self._cand.clear()
+        self._cand.append((x_cm, y_cm, now))
+        if len(self._cand) >= j.jump_confirm:
+            self._cand.clear()
+            log.warning("카메라 위치가 크게 바뀐 채 %d번 이어져 받아들입니다: 예상 (%.0f, %.0f) → (%.0f, %.0f) cm",
+                        j.jump_confirm, exp[0], exp[1], x_cm, y_cm)
+            return None
+        return (f"예상 위치 ({exp[0]:.0f}, {exp[1]:.0f})에서 {dist:.0f}cm (허용 {allowed:.0f}cm), "
+                f"연속 {len(self._cand)}/{j.jump_confirm}")
+
     def submit(self, x_cm: float, y_cm: float, yaw_deg: float | None = None, ts: float | None = None,
                z_cm: float | None = None, confidence: float | None = None) -> bool:
-        """새 추정값. ts가 이전 값보다 오래된(순서가 뒤바뀐) 값이면 무시하고 False."""
+        """새 추정값. ts가 이전 값보다 오래된(순서가 뒤바뀐) 값이면 무시하고 False.
+        위치 튐(_jump_check)이면 무시하고 False (last_reject에 이유)."""
+        fb_now = self.fallback.pose() if self.jump is not None else None
         with self._lock:
             if ts is not None and self._last_ts is not None and ts < self._last_ts:
                 return False
+            now = self._clock()
+            self._expected = (fb_now.x_cm, fb_now.y_cm) if fb_now is not None else None
+            why = self._jump_check(x_cm, y_cm, now)
+            if why is not None:
+                self.jumps_ignored += 1
+                self.last_reject = why
+                if now - self._jump_log_at >= 1.0:
+                    self._jump_log_at = now
+                    log.warning("카메라 위치 튐 무시 (%.0f, %.0f) cm: %s", x_cm, y_cm, why)
+                return False
+            self.last_reject = None
             if ts is not None:
                 self._last_ts = ts
             self._fix = (x_cm, y_cm, yaw_deg)

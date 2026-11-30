@@ -272,8 +272,10 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             return vision_error("OUT_OF_BOUNDS", f"지도({w_m:g}m x {h_m:g}m, 여유 {m:g}m) 밖 좌표입니다")
         if conf is not None and conf < settings.vision.min_confidence:
             return vision_error("LOW_CONFIDENCE", f"confidence {conf:g} < {settings.vision.min_confidence:g}")
-        backend.vision.submit(x_m * 100.0, y_m * 100.0, yaw, ts,
-                              None if z_m is None else z_m * 100.0, confidence=conf)  # m → cm
+        accepted = backend.vision.submit(x_m * 100.0, y_m * 100.0, yaw, ts,
+                                         None if z_m is None else z_m * 100.0, confidence=conf)  # m → cm
+        if not accepted and backend.vision.last_reject:
+            return {"ok": True, "ignored": "JUMP", "message": backend.vision.last_reject}   # 위치 튐 (7.3)
         return {"ok": True}
 
     @app.post("/vision/incident")

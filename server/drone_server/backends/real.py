@@ -23,7 +23,7 @@ def make_position_provider(settings: Settings) -> PositionProvider:
     if src == "estimate":
         return dr
     if src == "vision":
-        return VisionProvider(dr, settings.vision.stale_s)
+        return VisionProvider(dr, settings.vision.stale_s, jump=settings.vision)
     if src == "mission_pad":
         pads = {
             int(p["mid"]): {"x_cm": float(p["x_cm"]), "y_cm": float(p["y_cm"]), "rot_deg": float(p.get("rot_deg", 0))}

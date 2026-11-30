@@ -74,7 +74,9 @@ def test_longer_explicit_timeout_is_kept(settings, fake_djitellopy):
 
 def test_settings_file_disables_retries():
     s = load_settings()
-    assert s.real.cmd_retries == 1 and s.real.cmd_timeout_s >= 15
+    assert s.real.cmd_retries == 1
+    # 대기는 실측 최대 대답(약 10.4초)보다 길고, TT 15초 자동 착륙보다 짧아야 한다. 늦으면 그 전에 유지 신호
+    assert 10.5 <= s.real.cmd_timeout_s < 15 and 0 < s.real.stuck_keepalive_s < s.real.cmd_timeout_s
     assert TelloCfg().cmd_retries == 3   # 코드 기본값은 djitellopy와 같음 (sim은 그대로)
 
 

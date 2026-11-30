@@ -276,6 +276,9 @@
 - 마지막 값을 **서버가 받은 시각** 기준으로 `[vision] stale_s`초(기본 1.0) 이내면 `state.pos_source = "vision"`, 그 위치를 쓴다.
 - 그보다 오래되면 마지막 추정 위치에서부터 **명령 누적 추정**으로 이어 가고 `pos_source = "estimate"`가 된다.
 - 지도 밖 좌표(여유 `[vision] margin_m` 포함)는 `OUT_OF_BOUNDS`로 거부한다.
+- **위치 튐 거르기 (2026-11-30, `[vision] jump_*`):** 마지막으로 받아들인 위치 + 그 뒤 보낸 이동 명령에서 `jump_tol_cm` + 지난 시간 × `jump_drift_cm_s`
+  (최대 `jump_max_cm`)보다 먼 값은 쓰지 않고 `{"ok": true, "ignored": "JUMP", "message": "..."}`로 답한다(오류 아님 — 보내는 쪽은 그대로 계속 보내면 된다).
+  튄 값이 연속 `jump_confirm`번, 서로 `jump_confirm_cm` 안으로 오면 진짜 위치로 보고 받아들인다. 처음 값과 모드 전환 뒤 첫 값은 그냥 받는다.
 - **방향 보정 (real, 2026-11-23, `[real] heading_from_vision`):** `confidence` ≥ `heading_min_confidence`인 값의 `yaw_deg`와 TT 방향 센서의 차이를
   모아(최근 `heading_samples`개, 흔들림 ≤ `heading_max_spread_deg`) 이동 방향 계산에 더한다. TT를 지도 위쪽이 아닌 방향으로 켜도 바르게 이동한다.
   TT를 다시 연결하면 새로 모은다. 보정값은 서버 로그의 `방향 보정:`과 `move_to ... (센서 …, 카메라 보정 …)`에 나온다.
@@ -420,6 +423,10 @@ vision/ ──POST /vision/ugv (드론이 본 UGV 태그의 지도 위치)──
 **차 위치:** 드론 하단 카메라가 UGV 윗면 태그를 보면 그 지도 위치를 쓰고(`pos_source = "vision"`), 그 순간의 차 엔코더 값과 짝지어
 "엔코더 좌표 → 지도 좌표" 기준점을 잡는다. 드론이 못 보는 동안은 기준점 + 지금 엔코더 값(`"odom"`). 한 번도 못 봤으면 위치 없음.
 차 엔코더 값이 한 번에 `odom_jump_mm` 넘게 바뀌면(차 재시작·원점 재설정) 기준점을 버리고 `CAR_POSITION_LOST`를 알린다.
+**출발 지점 기준점 (2026-11-30, `[car] start_auto`):** 서버를 켠 뒤 차와 처음 연결돼 받은 STATUS의 엔코더 위치가 원점 근처(`start_odom_tol_mm`)면,
+차가 출발 지점(`start_cm`, 기본 정문)에 `start_yaw_deg` 방향으로 놓여 있다고 보고 기준점을 잡는다(`CAR_START_POSITION`) → **드론이 차를 못 봐도 경로 주행 가능**
+(`pos_source = "odom"`). 이미 움직였으면 잡지 않는다(`CAR_START_SKIPPED`). 서버를 켠 뒤 한 번만. 드론이 차를 보면 그 위치로 바로잡힌다.
+이 기준점에는 `route_anchor_max_s`가 아니라 `start_anchor_max_s`(0 = 제한 없음)를 쓴다.
 
 ### 13.1 `config.car`
 ```json
@@ -437,7 +444,7 @@ vision/ ──POST /vision/ugv (드론이 본 UGV 태그의 지도 위치)──
 | `{"type":"car_drive","v_mm_s":50,"omega_rad_s":-0.3}` | 조이스틱 (0.12초마다, **응답 없음**). 위 = +v, 왼쪽 = +ω. 서버가 `max_*`로 자른다 | 없음 |
 
 - 명령권 앱만 보낼 수 있다(1장). 명령권이 아닌 앱의 `car_drive`는 무시한다.
-- `car_route` 오류: `CAR_NO_RESPONSE`(차가 `reset_wait_s` 안에 원점 재설정을 알리지 않음 — 경로는 보내지 않음), `CAR_NOT_CONNECTED`(BLE 연결 안 됨), `CAR_NO_POSITION`(드론이 차를 아직 못 봄), `CAR_POSITION_OLD`(마지막 인식이
+- `car_route` 오류: `CAR_NO_RESPONSE`(차가 `reset_wait_s` 안에 원점 재설정을 알리지 않음 — 경로는 보내지 않음), `CAR_NOT_CONNECTED`(BLE 연결 안 됨), `CAR_NO_POSITION`(차 위치 모름: 드론이 차를 못 봤고 출발 지점 기준점도 없음), `CAR_POSITION_OLD`(마지막 인식이
   `route_anchor_max_s`보다 오래됨), `CAR_ESTOP`, `OUT_OF_BOUNDS`(지도 가장자리 `map_margin_cm` 밖), `BAD_REQUEST`(점 개수·형식).
 - **안전:** `car_drive`가 `drive_timeout_s`(0.5초) 끊기면 서버가 `STOP`. 앱 ping이 `link_timeout_s` 끊기거나 앱이 모두 나가면 움직이는 차를 `STOP`
   (`CAR_LINK_LOST_STOP`). 명령권 앱이 바뀌면 조이스틱 주행을 `STOP`. 드론 비상정지는 차와 무관하다.
@@ -451,7 +458,7 @@ vision/ ──POST /vision/ugv (드론이 본 UGV 태그의 지도 위치)──
 - `state`: 차 펌웨어(OpenRB) 상태 그대로: READY · MANUAL · ROUTE_READY(경로 있음, 대기) · **RUNNING**(경로 주행) · ESTOP · MOTOR_ERROR · LINK_LOST(ESP32-CAM 심장박동 0.6초 끊김). 연결 안 됨이면 null.
 - `pos_source`: `vision` | `odom` | null. `seen_age_s`: 드론이 마지막으로 차를 인식한 뒤 지난 초.
 - `route`: 서버가 보낸 경로(지도 cm, 첫 점 = 출발 위치). `wp` = 차가 향하는 점 번호(첫 점 포함 번호, 1부터). 차가 RUNNING에서 벗어나면(경로 끝 = ROUTE_READY, 또는 정지) null.
-- 이벤트: `CAR_CONNECTED` · `CAR_DISCONNECTED` · `CAR_LOCATED`(처음 인식) · `CAR_POSITION_LOST` · `CAR_ESTOP` · `CAR_ERROR`(ESP32-CAM이 보낸 ERROR, 예: `BLE_COMMAND_TOO_LONG`) · `CAR_LINK_LOST_STOP` · `CAR_ROUTE_DONE`(경로 끝 도착) · `CAR_ROUTE_NOT_STARTED`(START 뒤 `route_start_timeout_s` 안에 RUNNING이 안 됨 — 펌웨어는 거부해도 오류를 안 보냄).
+- 이벤트: `CAR_CONNECTED` · `CAR_DISCONNECTED` · `CAR_LOCATED`(처음 인식) · `CAR_START_POSITION`·`CAR_START_SKIPPED`(출발 지점 기준점, 2026-11-30) · `CAR_POSITION_LOST` · `CAR_ESTOP` · `CAR_ERROR`(ESP32-CAM이 보낸 ERROR, 예: `BLE_COMMAND_TOO_LONG`) · `CAR_LINK_LOST_STOP` · `CAR_ROUTE_DONE`(경로 끝 도착) · `CAR_ROUTE_NOT_STARTED`(START 뒤 `route_start_timeout_s` 안에 RUNNING이 안 됨 — 펌웨어는 거부해도 오류를 안 보냄).
 - 펌웨어 쪽 안전장치(참고): BLE가 끊기면 ESP32-CAM이 STOP, `DRIVE`가 0.3초 끊기면 OpenRB가 정지, ESP32-CAM 심장박동이 0.6초 끊기면 OpenRB가 정지.
 
 ### 13.4 `vision/` → 서버: `POST /vision/ugv`
@@ -578,5 +585,5 @@ S1~S4 슬롯 촬영(9장)을 대신한다(`[incident] method = "border"`). 설�
 | 0.5 | 2026-11-11 | 구현에 맞춰 명시: 실패 응답 `message`, vision 꺼짐·confidence 범위 → `BAD_REQUEST`, `ts`는 순서 확인용(오래되면 무시), stale 판정은 서버 수신 시각, vision `yaw_deg`는 표시용, 권장 빈도 2Hz 이상, `/` 상태의 `vision.last_age_s`, event `BAD_REQUEST`, 이륙 중 `return_home` BUSY, 귀환 중 goto 교체, `z_cm` 생략 시 고도 클램프, 도착 오차 약 20cm, `api_version` = 명세 버전 |
 | 0.6 | 2026-11-11 | 명령권 넘겨받기: 명령권 앱이 끊기면 남은 앱 중 가장 최근 연결 앱이 이어받음. 자동 착륙은 남은 앱이 없을 때(또는 명령권 앱의 ping이 끊길 때) |
 | 0.7 | 2026-11-21 | (2026-11-25 추가, 메시지 형식 변화 없음: 초기 정렬 event `ALIGN_START`·`ALIGN_DONE`·`ALIGN_FAILED`·`ALIGN_SKIPPED`, 정렬 중 `taking_off`. real은 이동 전 목표 쪽으로 기수를 돌림 — 서버 내부 동작) 2단계 병합: `/vision/pose`에 `z_m`(표시용) 추가, 조원 yaw 기준 변환 명시. 사건 보고 `POST /vision/incident`(9장), 앱 메시지 `incident`·`incidents`(3.5·3.6), event `INCIDENT_NEW`, 사건 사진 `GET /incidents/{id}/photo.jpg`. 실시간 영상: 입력 `ws /vision/video`(8장), 앱 `ws /ws/video`(10.2). AI 판별은 꺼 둠(`detection: null`). 위치 추적 모드 `esp32`(XIAO 컬러)/`tt_down`(TT 하단 흑백 320×240) 전환: `cmd set_vision_mode`, `state.vision`, `config.vision_modes`, 서버↔연결 프로그램 `vision_mode`/`bridge_status`, `WRONG_MODE`(11장). 사건 보고 기본 = 슬롯 촬영(`config.photo_slots`, 9장). 시험용 합성 카메라와 `GET /sim/truth`(12장). 구현 후 보완: 모듈별 yaw 기준, 슬롯 촬영은 측정 자세만, 서버 사건 검사·위경도 채움·모드별 중복 판정, 영상 앱 5초 정지 시 끊음, 사진 404 `NOT_FOUND`, 비상정지 후 바닥에서도 모드 전환, 카메라 명령 실패는 `CMD_FAILED`, 앱 사건 키 `id@ts` |
-| 0.8 | 2026-11-25 | 차(UGV, 미니 경찰차) 제어(13장): 서버가 조원 PWA와 같은 BLE 명령으로 차에 연결(`[car]`, `--car ble/mock/off`). `config.car`, `state.car`, 명령 `car_route`·`car_stop`·`car_estop`·`car_clear_estop`, 조이스틱 `car_drive`(응답 없음), 차 위치 = 드론 인식(`POST /vision/ugv`) + 엔코더, 오류 `CAR_*`, 이벤트 `CAR_*`, `/sim/truth`에 `ugv`. (추가) 드론 차 따라가기(13.5): `cmd follow_start`, `mode` `following`, 입력 `POST /vision/ugv_rel`, 오류 `NOT_FLYING`·`UGV_NOT_SEEN`, 이벤트 `FOLLOW_START`·`UGV_LOST`·`FOLLOW_EDGE` |
+| 0.8 | 2026-11-25 | 차(UGV, 미니 경찰차) 제어(13장): 서버가 조원 PWA와 같은 BLE 명령으로 차에 연결(`[car]`, `--car ble/mock/off`). `config.car`, `state.car`, 명령 `car_route`·`car_stop`·`car_estop`·`car_clear_estop`, 조이스틱 `car_drive`(응답 없음), 차 위치 = 드론 인식(`POST /vision/ugv`) + 엔코더, 오류 `CAR_*`, 이벤트 `CAR_*`, `/sim/truth`에 `ugv`. (추가) 드론 차 따라가기(13.5): `cmd follow_start`, `mode` `following`, 입력 `POST /vision/ugv_rel`, 오류 `NOT_FLYING`·`UGV_NOT_SEEN`, 이벤트 `FOLLOW_START`·`UGV_LOST`·`FOLLOW_EDGE`. (추가 2026-11-30) 위치 튐 거르기 `/vision/pose` 응답 `ignored: JUMP`(7.3), 차 출발 지점 기준점 `CAR_START_POSITION`·`CAR_START_SKIPPED`(13장) |
 | 0.9 | 2026-11-30 | 검은 테두리 사진 확인 + LLM 판별(14장): 슬롯 촬영 대신 `[incident] method = "border"`(`config.photo_slots` = `[]`). 입력 `POST /vision/photo_rel`, 서버 → vision `photo_capture`, 사건 `method` `border`·`capture_id`·`detection_status`·`detection_error`, 앱 메시지 `incident_update`, `mode` `inspecting`, event `PHOTO_FOUND`·`PHOTO_LOST`·`INSPECT_TIMEOUT`·`PHOTO_CAPTURE_FAILED`·`INSPECT_DONE`·`DETECT_DONE`·`DETECT_FAILED`. AI 판별 켬(조원 OpenAI 코드) |

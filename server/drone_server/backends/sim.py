@@ -72,7 +72,8 @@ def create_sim_backend(settings: Settings) -> SimBackend:
     elif cfg.pos_source == "estimate":
         provider = DeadReckoningProvider(home, frame=SimFrame(calib))
     elif cfg.pos_source == "vision":
-        provider = VisionProvider(DeadReckoningProvider(home, frame=SimFrame(calib)), settings.vision.stale_s)
+        provider = VisionProvider(DeadReckoningProvider(home, frame=SimFrame(calib)), settings.vision.stale_s,
+                                  jump=settings.vision)
     else:
         raise ValueError(f"[sim] pos_source는 estimate | sim_truth | vision: {cfg.pos_source!r}")
 
