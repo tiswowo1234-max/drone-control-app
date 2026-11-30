@@ -39,7 +39,7 @@ class MockBackend(DroneBackend):
         self._vel = (0.0, 0.0, 0.0, 0.0)   # set_velocity (앞, 오른쪽, 위 cm/s, 시계 °/s) — 드론 기준
         self._vel_t = time.monotonic()
         if self.cfg.pos_source == "vision":
-            self.vision = VisionProvider(_MockPoseProvider(self), settings.vision.stale_s)
+            self.vision = VisionProvider(_MockPoseProvider(self), settings.vision.stale_s, jump=settings.vision)
 
     # --- 내부 ---
     def _drain(self) -> None:

@@ -30,6 +30,11 @@ POLL_PERIOD_S = 0.1
 STALE_AFTER_S = 2.0   # 이 시간 동안 상태를 못 읽으면 연결 끊김으로 본다
 
 
+def no_reply(e: BaseException) -> bool:
+    """djitellopy가 대답 시간 초과로 실패했는지 (명령은 드론에 갔고 대답만 안 옴)."""
+    return "Did not receive a response" in str(e)
+
+
 def world_to_body(wx: float, wy: float, yaw_deg: float) -> tuple[float, float]:
     """기체 세계 변위 → 기체 기준 (전진, 오른쪽). yaw: 세계 +y가 0, 시계방향 +."""
     r = math.radians(yaw_deg)
@@ -105,6 +110,8 @@ class TelloBackend(DroneBackend):
         self._in_flight = 0  # 명령 스레드에서 실행 중이거나 기다리는 명령 수 (0이면 TT는 받은 명령을 다 끝낸 상태)
         self._last_cmd_t = time.monotonic()  # 마지막으로 TT에 명령을 보낸(또는 끝낸) 시각 — 유지 신호 판단용
         self._ka_pending = False
+        self._cmd_started_t: float | None = None   # 명령 스레드에서 지금 실행 중인 명령을 보낸 시각
+        self._stuck_ka_at: float | None = None     # 대답이 늦은 명령 중에 마지막으로 유지 신호를 보낸 시각
         self._ground_since: float | None = None
         self.self_landed = False  # TT가 스스로 착륙했다고 판단함 (컨트롤러가 읽고 지운다)
         # 방향 보정 (카메라로 잰 드론 방향 - TT 방향 센서). TT 센서는 켤 때 방향이 0°라 지도 위쪽과 다를 수 있다
@@ -254,15 +261,51 @@ class TelloBackend(DroneBackend):
                  want, have, "시계(cw)" if turn > 0 else "반시계(ccw)", deg)
 
         def rotate():
-            if turn > 0:
-                self._cmd.rotate_clockwise(deg)
-            else:
-                self._cmd.rotate_counter_clockwise(deg)
+            yaw0, t0 = self._raw.get("yaw"), time.monotonic()
+
+            def send():
+                if turn > 0:
+                    self._cmd.rotate_clockwise(deg)
+                else:
+                    self._cmd.rotate_counter_clockwise(deg)
+            try:
+                send()
+            except Exception as e:  # noqa: BLE001
+                if not no_reply(e):
+                    raise
+                # 대답이 안 옴: 실제로 돌았는지 방향 센서로 확인한다 (2026-11-30 실물: 돌았는데 대답만 빠진 경우가 많음).
+                # 안 돌았을 때만 한 번 더 보낸다 — 돌았는데 다시 보내면 두 번 돈다(2026-11-29: cw 163 → 326°)
+                self._refresh()
+                done = self._turn_done(yaw0, t0, deg if turn > 0 else -deg)
+                if done is False:
+                    log.warning("회전 %d° 대답 없음 + 방향이 그대로 → 한 번 더 보냅니다", deg)
+                    try:
+                        send()
+                    except Exception as e2:  # noqa: BLE001
+                        if not no_reply(e2):
+                            raise
+                        log.warning("다시 보낸 회전 %d°도 대답 없음 — 센서 방향을 다시 읽어 계속합니다", deg)
+                else:
+                    log.warning("회전 %d° 대답 없음 — %s 계속합니다", deg,
+                                "방향이 바뀌어 돌았다고 보고" if done else "확인할 수 없어(상태 정보 없음) 다시 보내지 않고")
             self._refresh()
         await self._call(rotate)
         if self.cfg.face_settle_s > 0:
             await asyncio.sleep(self.cfg.face_settle_s)
         await self._call(self._refresh)
+
+    def _turn_done(self, yaw0: Any, t0: float, signed_deg: float) -> bool | None:
+        """회전 명령 뒤 TT 방향 센서로 실제로 돌았는지. True = 돌았음, False = 거의 안 돎, None = 모름(상태가 안 들어옴)."""
+        yaw1 = self._raw.get("yaw")
+        if yaw0 is None or yaw1 is None or self._last_ok < t0 + 0.5:
+            return None
+        moved = abs((float(yaw1) - float(yaw0) + 180.0) % 360.0 - 180.0)
+        want = abs((signed_deg + 180.0) % 360.0 - 180.0) if abs(signed_deg) < 360 else 0.0
+        if want < 10:
+            return None
+        if moved >= 0.5 * want:
+            return True
+        return False if moved < 0.25 * want else True   # 조금이라도 돌았으면 두 번 돌지 않게 돈 것으로 본다
 
     def _move_yaw(self) -> float:
         """이동 계산에 쓰는 드론 방향 = TT 센서 yaw (+ 카메라로 구한 보정값)."""
@@ -298,8 +341,22 @@ class TelloBackend(DroneBackend):
         return h is not None and self.cfg.ground_h_cm > 0 and float(h) <= self.cfg.ground_h_cm
 
     def _maybe_keepalive(self) -> None:
-        """비행 중 명령이 keepalive_s 동안 없으면 'rc 0 0 0 0'(제자리, 응답 없음)을 명령 스레드로 보낸다."""
+        """비행 중 명령이 keepalive_s 동안 없으면 'rc 0 0 0 0'(제자리, 응답 없음)을 명령 스레드로 보낸다.
+        명령의 대답이 stuck_keepalive_s 넘게 안 오면(대답 유실) 기다리는 중이어도 바로 보낸다 — TT는 15초 무명령이면
+        스스로 착륙한다(2026-11-30 실물: ccw 22 대답이 빠져 20초 기다리는 동안 착륙)."""
         ka = self.cfg.keepalive_s
+        stuck = self.cfg.stuck_keepalive_s
+        st = self._cmd_started_t
+        if stuck > 0 and ka > 0 and self._flying and self._cmd is not None and st is not None:
+            now = time.monotonic()
+            if now - st >= stuck and (self._stuck_ka_at is None or now - self._stuck_ka_at >= ka):
+                self._stuck_ka_at = now
+                log.warning("명령 대답이 %.0f초째 없음 — 스스로 착륙하지 않게 유지 신호(rc 0 0 0 0)를 보냅니다", now - st)
+                try:
+                    self._cmd.send_rc_control(0, 0, 0, 0)   # 명령 스레드는 대답을 기다리느라 막혀 있어 여기서 바로 보낸다
+                except Exception as e:  # noqa: BLE001
+                    log.warning("유지 신호(rc 0 0 0 0) 실패: %s", e)
+            return
         if (ka <= 0 or not self._flying or self._cmd is None or self._in_flight or self._ka_pending
                 or time.monotonic() - self._last_cmd_t < ka):
             return
@@ -383,11 +440,13 @@ class TelloBackend(DroneBackend):
         self._in_flight += 1
 
         def run():
-            self._last_cmd_t = time.monotonic()
+            self._last_cmd_t = self._cmd_started_t = time.monotonic()
+            self._stuck_ka_at = None
             try:
                 return fn(*args)
             finally:
                 self._last_cmd_t = time.monotonic()
+                self._cmd_started_t = None
                 self._in_flight -= 1  # 취소돼도 명령 스레드에서 실제로 끝난 뒤에 줄인다
 
         try:
@@ -473,8 +532,36 @@ class TelloBackend(DroneBackend):
                 args = (fwd, -right, up)
 
             def go(a=args, d=map_delta):
+                v = self.vision
+                p0 = v.pose() if v is not None and v.fresh() else None
+                seq0 = v.seq if v is not None else 0
                 self.provider.begin_move()   # 구간 시작 시각 (카메라가 이미 반영한 몫을 다시 더하지 않게)
-                self._cmd.go_xyz_speed(*a, int(self.cfg.speed_cm_s))
+                try:
+                    self._cmd.go_xyz_speed(*a, int(self.cfg.speed_cm_s))
+                except Exception as e:  # noqa: BLE001
+                    if not no_reply(e):
+                        raise
+                    # 대답이 안 옴: 카메라 위치로 실제로 갔는지 확인하고, 안 갔을 때만 한 번 더 보낸다.
+                    # 카메라 위치가 없으면 확인할 수 없어 다시 보내지 않는다(두 번 가는 쪽이 더 위험) — 다음 반복에서 다시 잰다
+                    want = math.hypot(d[0], d[1])
+                    moved = None
+                    if p0 is not None and v.fresh() and v.seq > seq0 and want >= 15:
+                        p1 = v.pose()
+                        moved = math.hypot(p1.x_cm - p0.x_cm, p1.y_cm - p0.y_cm)
+                    cmd = "go " + " ".join(map(str, a))
+                    if moved is not None and moved < 0.4 * want:
+                        log.warning("이동 %s 대답 없음 + 카메라로 %.0f/%.0fcm만 움직임 → 한 번 더 보냅니다", cmd, moved, want)
+                        self.provider.begin_move()
+                        try:
+                            self._cmd.go_xyz_speed(*a, int(self.cfg.speed_cm_s))
+                        except Exception as e2:  # noqa: BLE001
+                            if not no_reply(e2):
+                                raise
+                            log.warning("다시 보낸 %s도 대답 없음 — 갔다고 보고 계속합니다", cmd)
+                    else:
+                        log.warning("이동 %s 대답 없음 — %s 계속합니다", cmd,
+                                    f"카메라로 {moved:.0f}cm 움직여 갔다고 보고" if moved is not None
+                                    else "확인할 수 없어(카메라 위치 없음) 다시 보내지 않고")
                 # 추정 위치 갱신도 명령 스레드에서 한다: 미션이 취소돼도 이미 날아간 구간은 반영되도록
                 self.provider.on_move(*d)
                 self._refresh()
