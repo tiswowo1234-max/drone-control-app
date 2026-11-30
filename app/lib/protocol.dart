@@ -49,6 +49,7 @@ class DroneState {
     this.batteryPct,
     this.vision,
     this.car,
+    this.incidentMode,
   });
 
   final double? ts;
@@ -66,8 +67,16 @@ class DroneState {
   /// 차(UGV) 상태 (v0.8 13장). 서버에 차 기능이 없으면 null.
   final CarStatus? car;
 
+  /// (v0.10 15장) 서버의 지금 사건 경보 모드 (`border` / `slot` / `tag`). 이전 서버면 null.
+  final String? incidentMode;
+
   /// 위치 추적 모드를 바꿀 수 있는 드론 상태인지 (docs/api.md 11장: 착지·호버링일 때만)
   bool get canSwitchVision => mode == 'idle' || mode == 'hovering';
+
+  /// 사건 경보 모드를 바꿀 수 있는 드론 상태인지 (docs/api.md v0.10 15.1:
+  /// 착지·호버링·비상정지 후 바닥에서만. 아니면 서버가 BUSY)
+  bool get canSwitchIncidentMode =>
+      mode == 'idle' || mode == 'hovering' || (mode == 'emergency' && !flying);
 
   factory DroneState.fromJson(Map<String, dynamic> j) {
     final t = j['target'];
@@ -86,9 +95,15 @@ class DroneState {
       batteryPct: _num(j['battery_pct']),
       vision: VisionStatus.fromJson(j['vision']),
       car: CarStatus.fromJson(j['car']),
+      incidentMode: j['incident_mode'] is String ? j['incident_mode'] as String : null,
     );
   }
 }
+
+/// 지도에 맞춰 쓸 사건 경보 모드 (docs/api.md v0.10 15장).
+/// 서버가 `state.incident_mode`를 보내면 그 값. 이전 서버(v0.9 이하)는 슬롯 목록이 있으면 `slot`, 없으면 `border`.
+String effectiveIncidentMode(AppConfig config, DroneState? st) =>
+    st?.incidentMode ?? (config.photoSlots.isNotEmpty ? 'slot' : 'border');
 
 /// `state.car` — 차(UGV, 미니 경찰차) 상태 (docs/api.md v0.8 13장)
 ///
@@ -208,7 +223,8 @@ class VisionStatus {
   }
 }
 
-/// AI 판별 결과 (docs/api.md v0.7 3.5 `detection`). 현재 서버는 판별을 꺼 두어 항상 null.
+/// AI(LLM) 판별 결과 (docs/api.md 3.5 `detection`, v0.9 14.5).
+/// 조원 `LLM_detects/schema.py`의 `Detection` + `model`.
 class Detection {
   const Detection({
     this.isAbnormal,
@@ -217,14 +233,24 @@ class Detection {
     this.needsHumanReview,
     this.imageQuality,
     this.description,
+    this.observations,
+    this.model,
   });
 
   final bool? isAbnormal;
+
+  /// LLM이 고른 영어 snake_case 이름 (예: `fire`, 이상 없으면 `normal`)
   final String? category;
   final String? urgency; // none · low · medium · high
   final bool? needsHumanReview;
   final String? imageQuality; // good · degraded · unusable
   final String? description;
+
+  /// LLM이 판정 전에 적은 관찰 내용 (한국어)
+  final String? observations;
+
+  /// 판별한 모델 이름 (`fake` = 시험용 가짜 결과)
+  final String? model;
 
   static Detection? fromJson(Object? v) {
     if (v is! Map) return null;
@@ -237,9 +263,14 @@ class Detection {
       needsHumanReview: b('needs_human_review'),
       imageQuality: s('image_quality'),
       description: s('description'),
+      observations: s('observations'),
+      model: s('model'),
     );
   }
 }
+
+/// 판별 상태 (docs/api.md v0.9 3.5 `detection_status`)
+const kDetectionStatuses = {'off', 'pending', 'done', 'failed'};
 
 /// 사건 보고 하나 (docs/api.md v0.7 3.5)
 class Incident {
@@ -257,6 +288,10 @@ class Incident {
     this.mode,
     this.method,
     this.detection,
+    this.detectionStatus = 'off',
+    this.detectionError,
+    this.captureId,
+    this.tagId,
   });
 
   final String id;
@@ -280,9 +315,29 @@ class Incident {
   /// 찍은 카메라 모드 (`esp32` / `tt_down`)
   final String? mode;
 
-  /// `slot` / `photo_finder`
+  /// `slot` / `photo_finder` / `border`(v0.9 검은 테두리 사진)
   final String? method;
   final Detection? detection;
+
+  /// (v0.9) `off`(판별 안 함) · `pending`(LLM 판별 중) · `done`(결과 있음) · `failed`(실패)
+  final String detectionStatus;
+
+  /// (v0.9) 판별 실패 이유 (한국어). 실패가 아니면 null.
+  final String? detectionError;
+
+  /// (v0.9) 서버가 요청한 촬영이면 그 id (예: `cap-3`)
+  final String? captureId;
+
+  /// (v0.10) mode 3 경보 태그 번호 (`method == 'tag'`), 아니면 null
+  final int? tagId;
+
+  /// mode 3 경보 태그 사건인지 (AI 판별 없음)
+  bool get isTagAlert => method == 'tag';
+
+  bool get detectionPending => detectionStatus == 'pending';
+
+  /// 판별이 끝났는지 (결과가 왔거나 실패)
+  bool get detectionFinished => detectionStatus == 'done' || detectionStatus == 'failed';
 
   /// 앱 안에서 "확인함"을 기억할 때 쓰는 열쇠.
   /// 서버를 다시 켜면 id가 inc-1부터 다시 시작하므로 시각도 함께 쓴다.
@@ -292,8 +347,12 @@ class Incident {
       ? null
       : DateTime.fromMillisecondsSinceEpoch((ts! * 1000).round());
 
-  /// 사람이 읽는 장소 (예: "S4 · slot S4, unnamed building")
+  /// 사람이 읽는 장소 (예: "S4 · slot S4, unnamed building", 경보 태그면 "경보 태그 4번")
   String get placeText {
+    if (isTagAlert) {
+      final t = tagId == null ? '경보 태그' : '경보 태그 $tagId번';
+      return (place != null && place!.isNotEmpty && place != t) ? '$t · $place' : t;
+    }
     final s = slot == null ? null : 'S$slot';
     final parts = <String>[
       ?s,
@@ -315,6 +374,12 @@ class Incident {
     final geo = v['geo'];
     final drone = v['drone_pos'];
     String? s(String k) => v[k] is String ? v[k] as String : null;
+    final detection = Detection.fromJson(v['detection']);
+    // 이전 서버(v0.8 이하)는 detection_status가 없다 → 결과가 있으면 done, 없으면 off
+    final rawStatus = s('detection_status');
+    final status = kDetectionStatuses.contains(rawStatus)
+        ? rawStatus!
+        : (detection == null ? 'off' : 'done');
     return Incident(
       id: id.toString(),
       ts: _num(v['ts']),
@@ -328,7 +393,11 @@ class Incident {
       photoUrl: s('photo_url'),
       mode: s('mode'),
       method: s('method'),
-      detection: Detection.fromJson(v['detection']),
+      detection: detection,
+      detectionStatus: status,
+      detectionError: s('detection_error'),
+      captureId: s('capture_id'),
+      tagId: v['tag_id'] is num ? (v['tag_id'] as num).toInt() : null,
     );
   }
 }
@@ -396,6 +465,9 @@ sealed class ServerMessage {
       case 'incidents':
         final items = j['items'] is List ? j['items'] as List : const [];
         return IncidentsMsg([for (final v in items) ?Incident.fromJson(v)]);
+      case 'incident_update':
+        final inc = Incident.fromJson(j['incident']);
+        return inc == null ? null : IncidentUpdateMsg(inc);
     }
     return null;
   }
@@ -431,6 +503,13 @@ class IncidentMsg extends ServerMessage {
 class IncidentsMsg extends ServerMessage {
   const IncidentsMsg(this.items);
   final List<Incident> items;
+}
+
+/// 사건 하나가 바뀜 — LLM 판별 결과 도착 등 (docs/api.md v0.9 14.5).
+/// 같은 사건(`id@ts`)을 통째로 바꾼다. 새 사건 알림은 띄우지 않는다.
+class IncidentUpdateMsg extends ServerMessage {
+  const IncidentUpdateMsg(this.incident);
+  final Incident incident;
 }
 
 /// 앱 → 서버 `cmd` JSON (docs/api.md 4.1)
@@ -501,6 +580,7 @@ String modeKo(String mode) => switch (mode) {
       'moving' => '이동 중',
       'returning' => '귀환 중',
       'following' => '차 따라가는 중',
+      'inspecting' => '사진 확인 중',
       'landing' => '착륙 중',
       'emergency' => '비상 정지',
       _ => mode,
@@ -562,6 +642,34 @@ String visionModeShort(String? m) => switch (m) {
 String incidentMethodKo(String? m) => switch (m) {
       'slot' => '슬롯 촬영',
       'photo_finder' => '사진 찾기',
+      'border' => '검은 테두리 사진',
+      'tag' => '경보 태그',
+      null => '-',
+      _ => m,
+    };
+
+/// 사건 경보 모드 → 설정 화면 이름 (docs/api.md v0.10 15장).
+/// [tagIds]: mode 3 경보 태그 번호 (`config.alert_tags`). 비어 있으면 번호를 빼고 쓴다.
+String incidentModeTitle(String m, [List<int> tagIds = const []]) => switch (m) {
+      'border' => 'mode 1 · 검은 테두리 사진 (AI 판별)',
+      'slot' => 'mode 2 · S1~S4 슬롯',
+      'tag' => tagIds.isEmpty ? 'mode 3 · 경보 태그' : 'mode 3 · 경보 태그 (${tagIds.join('·')}번)',
+      _ => m,
+    };
+
+/// 사건 경보 모드 → 한 줄 설명
+String incidentModeHelp(String m) => switch (m) {
+      'border' => '출동하다 검은 테두리 사진을 보면 멈춰서 사진 위에 맞춰 찍고, AI(LLM)가 이상 여부를 판별합니다',
+      'slot' => '지도의 보라색 S1~S4를 눌러 출동하면, 슬롯 위에서 떠 있을 때 슬롯 사진을 잘라 알립니다 (AI 판별 없음)',
+      'tag' => '지도의 빨간 마름모 태그가 드론 카메라에 보이면 그 자리에서 멈춰 떠 있고 알립니다 (AI 판별 없음)',
+      _ => '서버가 알려 준 모드입니다',
+    };
+
+/// 사건 경보 모드 → 짧은 이름 (상태 줄용)
+String incidentModeShort(String? m) => switch (m) {
+      'border' => 'mode 1 테두리 사진',
+      'slot' => 'mode 2 슬롯',
+      'tag' => 'mode 3 경보 태그',
       null => '-',
       _ => m,
     };
@@ -574,6 +682,45 @@ String urgencyKo(String? u) => switch (u) {
       'high' => '높음',
       null => '-',
       _ => u,
+    };
+
+/// 사진 상태 (AI가 본 사진 품질) → 한국어
+String imageQualityKo(String? q) => switch (q) {
+      'good' => '좋음',
+      'degraded' => '흐림·일부 가림',
+      'unusable' => '판단 불가',
+      null => '-',
+      _ => q,
+    };
+
+/// AI 판별 종류(영어 snake_case) → 한국어. 모르는 값은 영어 그대로.
+/// LLM이 이름을 스스로 고르므로 자주 나올 만한 것만 옮긴다.
+String categoryKo(String? c) {
+  if (c == null || c.isEmpty) return '-';
+  final ko = switch (c) {
+    'normal' => '이상 없음',
+    'fire' => '화재',
+    'smoke' => '연기',
+    'fight' || 'violence' || 'assault' => '폭력·싸움',
+    'intrusion' || 'trespassing' || 'intruder' => '무단 침입',
+    'vandalism' || 'property_damage' => '기물 파손',
+    'theft' => '도난',
+    'injury' || 'medical_emergency' || 'person_down' || 'fallen_person' => '응급 환자',
+    'flood' || 'water_leak' => '침수·누수',
+    'suspicious_object' || 'unattended_object' => '수상한 물건',
+    'suspicious_person' || 'suspicious_activity' => '수상한 행동',
+    'accident' || 'traffic_accident' => '사고',
+    _ => null,
+  };
+  return ko == null ? c : '$ko ($c)';
+}
+
+/// 판별 상태 → 짧은 한국어 (목록 표시용)
+String detectionStatusKo(String s) => switch (s) {
+      'pending' => '판별 중',
+      'done' => '판별 완료',
+      'failed' => '판별 실패',
+      _ => '판별 없음',
     };
 
 double? _num(Object? v) => v is num ? v.toDouble() : null;

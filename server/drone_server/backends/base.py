@@ -62,6 +62,11 @@ class DroneBackend(ABC):
         이 속도로 움직인 만큼 추정 위치도 옮긴다."""
         raise BackendError(f"{self.name} 백엔드는 속도 명령을 지원하지 않습니다")
 
+    async def rotate_by(self, deg: float) -> None:
+        """제자리 회전 (시계 +, 도). 끝날 때까지 기다린다. 사진 확인(api.md 14.3)에서 사진 긴 변에 기수를 맞출 때 쓴다.
+        속도 명령 중이었으면 먼저 멈춘다."""
+        raise BackendError(f"{self.name} 백엔드는 회전 명령을 지원하지 않습니다")
+
     @abstractmethod
     async def hover(self) -> None:
         """진행 중 이동을 멈추고 제자리 호버링."""

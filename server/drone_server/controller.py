@@ -3,6 +3,7 @@
 - 명령(cmd)을 받으면 검사 후 바로 ack를 돌려주고, 실제 비행은 '미션' 작업(asyncio Task)으로 실행한다.
 - 새 명령이 오면 진행 중 미션을 취소한다. stop/land/emergency는 언제든 우선 처리된다.
 - 감시 루프: 앱 ping 끊김 → 자동 착륙, 배터리 경고, 드론 연결 변화 알림.
+- (v0.9) 사진 확인: 출동 중 vision이 검은 테두리 사진을 보면 출동을 멈추고 미션 _m_inspect로 정렬·촬영한다 (api.md 14장).
 """
 from __future__ import annotations
 
@@ -11,18 +12,22 @@ import contextlib
 import logging
 import math
 import time
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from .backends.base import DroneBackend
 from .safety import SafetyError, check_battery, check_target, clamp_alt
-from .settings import VISION_MODES, FollowCfg, Settings
+from .settings import INCIDENT_MODES, VISION_MODES, FollowCfg, Settings
 from .tags import load_tags, nearest_tag
 
 log = logging.getLogger("drone_server.controller")
 
-COMMANDS = ("takeoff", "goto", "stop", "land", "return_home", "emergency", "set_vision_mode", "follow_start")
-FLIGHT_MODES = ("taking_off", "hovering", "moving", "returning", "landing", "following")
+COMMANDS = ("takeoff", "goto", "stop", "land", "return_home", "emergency", "set_vision_mode", "follow_start",
+            "set_incident_mode")
+# mode 3 경보 태그를 보면 멈출 비행 상태 (api.md 15.3). 이륙·정렬·착륙·비상정지·사진 확인 중에는 알리기만 한다
+TAG_STOP_MODES = ("moving", "returning", "following")
+FLIGHT_MODES = ("taking_off", "hovering", "moving", "returning", "landing", "following", "inspecting")
 
 EventSink = Callable[[dict], Awaitable[None]]
 
@@ -64,6 +69,41 @@ def follow_velocity(fwd_cm: float, right_cm: float, rel_yaw_deg: float, f: Follo
     return vf, vr
 
 
+def inspect_alt_cm(s: Settings, vision_mode: str) -> float:
+    """사진 확인 촬영 높이 (카메라 ~ 사진, cm, api.md 14.3).
+
+    바깥 테두리(17x23cm)가 화면의 fill_frac을 채우는 높이. 정렬 뒤 사진 긴 변 = 드론 앞뒤 축이므로,
+    카메라 장착 yaw가 ±90°에 가까우면(TT 하단 -90°) 긴 변이 화면 가로, 아니면 세로에 놓인다.
+    TT 바닥 센서가 낮은 높이에서 불안정해 [inspect]·[limits] min_alt_cm보다 낮게는 내려가지 않는다."""
+    i = s.inspect
+    w_px, h_px, hfov, mount = s.bridge.camera(vision_mode)
+    th = math.tan(math.radians(hfov) / 2.0)
+    tv = th * h_px / w_px
+    short, long = i.outer_cm
+    along_width = abs(math.sin(math.radians(mount))) >= math.sqrt(0.5)
+    on_w, on_h = (long, short) if along_width else (short, long)
+    need = max(on_w / (2.0 * th * i.fill_frac), on_h / (2.0 * tv * i.fill_frac))
+    return max(need, i.min_alt_cm, s.limits.min_alt_cm)
+
+
+def _clamp_vec(a: float, b: float, limit: float) -> tuple[float, float]:
+    n = math.hypot(a, b)
+    if n > limit > 0:
+        return a * limit / n, b * limit / n
+    return a, b
+
+
+@dataclass(frozen=True)
+class PhotoRel:
+    """vision이 본 검은 테두리 사진 (드론 기준, api.md 14.2)."""
+    fwd_cm: float
+    right_cm: float
+    height_cm: float
+    rel_yaw_deg: float           # 드론 앞쪽 → 사진 긴 변, 시계 +, (-90, 90]
+    full_view: bool = True
+    map_xy: tuple[float, float] | None = None
+
+
 class Controller:
     def __init__(self, settings: Settings, backend: DroneBackend, emit: EventSink | None = None,
                  vision_link: Any = None):
@@ -84,6 +124,19 @@ class Controller:
         # UGV 따라가기: vision이 보낸 '드론 기준 차 위치' 최신 값 (POST /vision/ugv_rel)
         self.ugv_rel: tuple[float, float, float] | None = None   # (앞 cm, 오른쪽 cm, 차 방향 - 드론 방향 °)
         self.ugv_rel_at: float | None = None
+        # 사진 확인 (v0.9): vision이 보낸 '드론 기준 사진 위치' 최신 값 (POST /vision/photo_rel)
+        self.photo_rel: PhotoRel | None = None
+        self.photo_rel_at: float | None = None
+        self.photo_map: tuple[float, float] | None = None   # 마지막으로 '측정된' 사진 지도 위치 (cm)
+        self.photo_map_at: float | None = None
+        self._inspected: list[tuple[float, float, float]] = []   # 최근 확인한 사진 (x cm, y cm, 시각)
+        self._incident_mode = settings.incident.method            # vision_link가 없을 때(시험) 쓰는 값
+        self.alerted_tags: dict[int, str] = {}                     # mode 3: 이미 알린 태그 → 처음 사건 id
+        self._goto_target: tuple[float, float] | None = None
+        self.inspect_armed = False           # goto로 켜지고, 사진 확인 시작·다른 명령으로 꺼진다 (출동당 한 번)
+        self._photo_obs: deque[float] = deque()
+        self._cap_seq = 0
+        self._capture_waiters: dict[str, asyncio.Future] = {}
 
     # ------------------------------------------------------------------ 출력
     async def event(self, level: str, code: str, message: str) -> None:
@@ -109,6 +162,7 @@ class Controller:
         }
         if self.vision_link is not None:
             msg["vision"] = self.vision_link.state()
+        msg["incident_mode"] = self.incident_mode
         return msg
 
     def _default_z(self, t) -> float:
@@ -125,6 +179,105 @@ class Controller:
 
     def ugv_rel_age(self) -> float | None:
         return None if self.ugv_rel_at is None else time.monotonic() - self.ugv_rel_at
+
+    # ------------------------------------------------------------------ 사진 확인 (v0.9)
+    @property
+    def incident_mode(self) -> str:
+        """지금 사건 경보 모드 (v0.10): border / slot / tag (앱 설정에서 바꿈)."""
+        vl = self.vision_link
+        m = getattr(vl, "incident_mode", None) if vl is not None else None
+        return m if isinstance(m, str) else self._incident_mode
+
+    def _inspect_on(self) -> bool:
+        return self.s.inspect.enabled and self.incident_mode == "border"
+
+    async def on_tag_alert(self, tag_id: int) -> bool:
+        """mode 3 경보 태그를 처음 봄 → 출동·귀환·따라가기 중이면 멈추고 호버링 (api.md 15.3). 멈췄으면 True."""
+        async with self._lock:
+            t = self.b.telemetry()
+            if not (t.connected and t.flying and self.mode in TAG_STOP_MODES):
+                return False
+            log.info("경보 태그 %d번: %s 중 멈추고 호버링", tag_id, self.mode)
+            await self._cancel_mission()
+            self._disarm()
+            self.mode, self.target = "hovering", None
+            self._start(self._m_hover())
+            return True
+
+    def _disarm(self) -> None:
+        self.inspect_armed = False
+        self._photo_obs.clear()
+
+    def _photo_map_estimate(self, rel: PhotoRel) -> tuple[float, float] | None:
+        """사진 지도 위치: vision이 잰 값, 없으면 서버가 아는 드론 위치·방향 + 드론 기준 위치."""
+        if rel.map_xy is not None:
+            return rel.map_xy
+        p = self.b.telemetry().pos
+        if p is None:
+            return None
+        r = math.radians(p.yaw_deg)
+        return (p.x_cm + rel.fwd_cm * math.sin(r) + rel.right_cm * math.cos(r),
+                p.y_cm + rel.fwd_cm * math.cos(r) - rel.right_cm * math.sin(r))
+
+    def _recently_inspected(self, xy: tuple[float, float] | None) -> bool:
+        """방금 확인한 사진인가 (revisit_cm 안, revisit_s 안). 출동 목표가 그 사진이면 사용자가 다시 보려는 것 → False."""
+        i = self.s.inspect
+        now = time.monotonic()
+        self._inspected = [e for e in self._inspected if now - e[2] <= i.revisit_s]
+        if xy is None:
+            return False
+        for x, y, _ in self._inspected:
+            if math.hypot(xy[0] - x, xy[1] - y) <= i.revisit_cm:
+                tg = self._goto_target
+                return not (tg is not None and math.hypot(tg[0] - x, tg[1] - y) <= i.revisit_cm)
+        return False
+
+    async def on_photo_relative(self, rel: PhotoRel) -> bool:
+        """vision이 검은 테두리 사진을 봄. 감지가 켜져 있고 출동 중(이동·도착 호버링)이며
+        trigger_window_s 안에 trigger_min_obs번 보였으면 출동을 멈추고 사진 확인을 시작한다. 시작했으면 True."""
+        now = time.monotonic()
+        self.photo_rel, self.photo_rel_at = rel, now
+        if rel.map_xy is not None:
+            self.photo_map, self.photo_map_at = rel.map_xy, now
+        i = self.s.inspect
+        if not (self._inspect_on() and self.inspect_armed and self.mode in ("moving", "hovering")):
+            return False
+        xy = self._photo_map_estimate(rel)
+        if self._recently_inspected(xy):
+            return False
+        obs = self._photo_obs
+        obs.append(now)
+        while obs and obs[0] < now - i.trigger_window_s:
+            obs.popleft()
+        if len(obs) < i.trigger_min_obs:
+            return False
+        async with self._lock:
+            t = self.b.telemetry()
+            if not (self.inspect_armed and self.mode in ("moving", "hovering") and t.connected and t.flying):
+                return False
+            self._disarm()
+            await self._cancel_mission()
+            log.info("사진 발견: 드론 기준 앞 %.1f 오른쪽 %.1f cm, 높이 %.1f cm, 긴 변 %.1f°%s",
+                     rel.fwd_cm, rel.right_cm, rel.height_cm, rel.rel_yaw_deg,
+                     f", 지도 ({rel.map_xy[0]:.1f}, {rel.map_xy[1]:.1f}) cm" if rel.map_xy else "")
+            if xy is not None:
+                self._inspected.append((xy[0], xy[1], time.monotonic()))
+            self.mode, self.target = "inspecting", rel.map_xy
+            self._start(self._m_inspect())
+        return True
+
+    def recent_photo_map(self, max_age_s: float) -> tuple[float, float] | None:
+        """max_age_s 안에 측정된 사진 지도 위치 (cm). 촬영 높이(30cm)에서는 바닥 태그가 안 보여
+        촬영 장에 위치가 없을 수 있다 → 정렬 중 마지막으로 잰 값으로 사건 위치를 채운다 (api.md 14.3)."""
+        if self.photo_map is None or self.photo_map_at is None or time.monotonic() - self.photo_map_at > max_age_s:
+            return None
+        return self.photo_map
+
+    def on_incident(self, capture_id: str | None) -> None:
+        """사건 보고가 들어옴 → 그 촬영 요청을 기다리던 미션을 깨운다."""
+        fut = self._capture_waiters.get(capture_id) if capture_id else None
+        if fut is not None and not fut.done():
+            fut.set_result(True)
 
     def note_alive(self) -> None:
         """제어 앱의 ping(또는 명령)을 받았을 때 호출."""
@@ -317,6 +470,160 @@ class Controller:
                 await self.b.set_velocity(0.0, 0.0, 0.0, 0.0)
         self.mode = "hovering"
 
+    async def _m_inspect(self) -> None:
+        """사진 확인 (api.md 14.3): 멈춤 → 중심 맞춤·회전·하강 → 촬영 요청 → 비행 고도로 올라가 호버링.
+        미션이므로 stop·land·emergency·goto·앱 끊김 착륙이 취소하고 먼저 처리된다(취소돼도 속도 0을 보낸다)."""
+        i = self.s.inspect
+        t0 = time.monotonic()
+        vmode = self.vision_link.mode if self.vision_link is not None else self.s.bridge.default_mode
+        alt_goal = inspect_alt_cm(self.s, vmode)
+        await self.event("info", "PHOTO_FOUND", f"사진을 찾았습니다. 멈추고 사진 위에 맞춘 뒤 {alt_goal:.0f}cm 높이에서 촬영합니다")
+        captured = False
+        try:
+            await self.b.hover()
+            result = await self._inspect_align(alt_goal, t0)
+            await self.b.set_velocity(0.0, 0.0, 0.0, 0.0)
+            if result == "ok":
+                captured = await self._inspect_capture()
+            elif result == "lost":
+                await self.event("warn", "PHOTO_LOST",
+                                 f"사진을 {i.coast_s:g}초 동안 못 봐서 사진 확인을 그만두고 비행 고도로 올라갑니다")
+            else:
+                await self.event("warn", "INSPECT_TIMEOUT",
+                                 f"{i.align_timeout_s:g}초 안에 사진 위에 맞추지 못해 그만두고 비행 고도로 올라갑니다")
+            await self._climb_to(self.s.limits.default_alt_cm)
+        finally:
+            with contextlib.suppress(Exception):   # 취소(stop·착륙)·실패 때도 반드시 멈춘다
+                await self.b.set_velocity(0.0, 0.0, 0.0, 0.0)
+        self.mode, self.target = "hovering", None
+        if captured:
+            await self.event("info", "INSPECT_DONE", "사진을 찍어 보냈습니다. 비행 고도에서 제자리에 떠 있습니다")
+
+    async def _inspect_align(self, alt_goal: float, t0: float) -> str:
+        """rc 속도로 사진 위에 맞춘다. 반환: "ok"(settle_s 동안 다 맞음) / "lost" / "timeout".
+
+        관측 사이(5Hz)에는 보낸 속도만큼 드론이 움직였다고 보고 빼서 계산한다(따라가기와 같은 지연 보정).
+        회전 뒤에는 옛 기수로 잰 관측을 버리고 새 관측을 기다린다."""
+        i = self.s.inspect
+        vf = vr = vz = 0.0
+        moved = [0.0, 0.0, 0.0]          # 마지막 관측 뒤 드론 이동 (앞·오른쪽·위 cm)
+        seen_at = None
+        valid_after = -math.inf          # 이 시각 이후 관측만 쓴다 (회전하면 갱신)
+        wait_from = time.monotonic()     # 쓸 관측이 없을 때 '놓침' 시간의 기준
+        good_since = None
+        edge_warned = False
+        t_prev = time.monotonic()
+        while True:
+            now = time.monotonic()
+            dt = now - t_prev
+            t_prev = now
+            moved[0] += vf * dt
+            moved[1] += vr * dt
+            moved[2] += vz * dt
+            if now - t0 > i.align_timeout_s:
+                return "timeout"
+            p, at = self.photo_rel, self.photo_rel_at
+            usable = p is not None and at is not None and at >= valid_after
+            if usable and at != seen_at:
+                seen_at, moved = at, [0.0, 0.0, 0.0]
+            age = (now - at) if usable else math.inf
+            if usable and age <= i.lost_s:
+                ef, er = p.fwd_cm - moved[0], p.right_cm - moved[1]
+                h = p.height_cm + moved[2]
+                dist = math.hypot(ef, er)
+                yaw_ok = abs(p.rel_yaw_deg) <= i.yaw_tol_deg
+                near = dist <= 2.0 * i.center_tol_cm
+                if near and not yaw_ok:
+                    # 가운데 왔으니 멈추고 긴 변에 기수를 맞춘다 (사진 중심 위에서 돌면 사진은 가운데 그대로)
+                    await self.b.set_velocity(0.0, 0.0, 0.0, 0.0)
+                    vf = vr = vz = 0.0
+                    log.info("사진 확인: 긴 변에 맞춰 %+.0f° 회전", p.rel_yaw_deg)
+                    await self.b.rotate_by(p.rel_yaw_deg)
+                    # 회전 전·중에 찍힌 화면의 값이 늦게 도착하므로 rotate_settle_s 뒤 관측부터 쓴다
+                    valid_after = wait_from = time.monotonic() + i.rotate_settle_s
+                    good_since = None
+                    t_prev = time.monotonic()
+                    continue
+                vf, vr = _clamp_vec(ef * i.gain_per_s, er * i.gain_per_s, i.max_speed_cm_s)
+                if near and yaw_ok:
+                    ez = alt_goal - h
+                    vz = max(-i.max_vz_cm_s, min(i.max_vz_cm_s, ez * i.vz_gain_per_s))
+                else:
+                    vz = 0.0
+                good = (dist <= i.center_tol_cm and yaw_ok and abs(alt_goal - h) <= i.alt_tol_cm and p.full_view)
+                if good:
+                    good_since = good_since if good_since is not None else now
+                    if now - good_since >= i.settle_s:
+                        log.info("사진 확인: 정렬 완료 (중심 %.1f cm, 긴 변 %.1f°, 높이 %.1f cm, %.1f초)",
+                                 dist, p.rel_yaw_deg, h, now - t0)
+                        return "ok"
+                else:
+                    good_since = None
+            elif usable and age <= i.coast_s:
+                # 잠깐 놓침: 마지막으로 본 사진 위치 쪽으로 천천히 (높이는 그대로)
+                ef, er = p.fwd_cm - moved[0], p.right_cm - moved[1]
+                vf, vr = _clamp_vec(ef * i.gain_per_s, er * i.gain_per_s, i.max_speed_cm_s * i.coast_scale)
+                vz = 0.0
+                good_since = None
+            elif not usable and now - wait_from <= i.coast_s:
+                vf = vr = vz = 0.0        # 회전 직후: 제자리에서 새 관측을 기다린다
+                good_since = None
+            else:
+                return "lost"
+            vf, vr, blocked = self._edge_guard(vf, vr)
+            if blocked and not edge_warned:
+                await self.event("warn", "FOLLOW_EDGE", "지도 경계·비행 반경에 닿아 그 방향으로는 움직이지 않습니다")
+            edge_warned = blocked
+            await self.b.set_velocity(vf, vr, vz, 0.0)
+            await asyncio.sleep(i.period_s)
+
+    async def _inspect_capture(self) -> bool:
+        """vision에 촬영을 요청하고 그 사건 보고를 기다린다 (api.md 14.3). 받았으면 True."""
+        i = self.s.inspect
+        self._cap_seq += 1
+        cap_id = f"cap-{self._cap_seq}"
+        fut = asyncio.get_running_loop().create_future()
+        self._capture_waiters[cap_id] = fut
+        try:
+            sent = self.vision_link is not None and await self.vision_link.request_capture(cap_id)
+            if sent:
+                log.info("사진 확인: 촬영 요청 %s", cap_id)
+                try:
+                    await asyncio.wait_for(fut, i.capture_timeout_s)
+                    return True
+                except asyncio.TimeoutError:
+                    why = f"{i.capture_timeout_s:g}초 안에 사진이 오지 않았습니다"
+            else:
+                why = "위치 인식 연결 프로그램(vision)이 연결되어 있지 않습니다"
+        finally:
+            self._capture_waiters.pop(cap_id, None)
+        await self.event("warn", "PHOTO_CAPTURE_FAILED", f"사진 촬영 실패: {why}")
+        return False
+
+    async def _climb_to(self, z_goal: float) -> None:
+        """rc 상하 속도로 비행 고도까지 올라간다(사진 확인 뒤). 고도를 모르면 시간으로 계산해 올라간다."""
+        i = self.s.inspect
+        p = self.b.telemetry().pos
+        z0 = p.z_cm if p is not None else None
+        dz_est = (z_goal - z0) if z0 is not None else z_goal - inspect_alt_cm(
+            self.s, self.vision_link.mode if self.vision_link is not None else self.s.bridge.default_mode)
+        if dz_est <= i.alt_tol_cm:
+            return
+        t_end = time.monotonic() + dz_est / i.max_vz_cm_s * 2.0 + 2.0
+        t_blind = time.monotonic() + dz_est / i.max_vz_cm_s
+        try:
+            while time.monotonic() < t_end:
+                p = self.b.telemetry().pos
+                if p is not None:
+                    if z_goal - p.z_cm <= i.alt_tol_cm:
+                        break
+                elif time.monotonic() >= t_blind:
+                    break
+                await self.b.set_velocity(0.0, 0.0, i.max_vz_cm_s, 0.0)
+                await asyncio.sleep(i.period_s)
+        finally:
+            await self.b.set_velocity(0.0, 0.0, 0.0, 0.0)
+
     async def _m_hover(self) -> None:
         await self.b.hover()
         self.mode = "hovering"
@@ -360,6 +667,7 @@ class Controller:
         check_battery(self.s, t.battery_pct)
         self.note_alive()
         await self._cancel_mission()
+        self._disarm()
         self.mode, self.target = "taking_off", None
         self._start(self._m_takeoff())
 
@@ -389,6 +697,9 @@ class Controller:
                  f"({t.pos.x_cm:.1f}, {t.pos.y_cm:.1f}, {t.pos.z_cm:.1f}) cm [{t.pos_source}]" if t.pos else "모름")
         self.target = (x, y)
         self.mode = "moving" if t.flying else "taking_off"
+        self._disarm()
+        self.inspect_armed = self._inspect_on()   # (v0.9) 출동하면 사진 감지를 켠다 (출동당 한 번)
+        self._goto_target = (x, y)
         self._start(self._m_goto(x, y, z))
 
     async def _c_stop(self, msg: dict) -> None:
@@ -396,6 +707,7 @@ class Controller:
         if self.mode == "landing":
             raise SafetyError("BUSY", "착륙 중에는 멈출 수 없습니다")
         await self._cancel_mission()
+        self._disarm()
         self.target = None
         if t.flying and self.mode != "emergency":
             self.mode = "hovering"
@@ -406,6 +718,7 @@ class Controller:
         if self.mode in ("landing", "emergency") or not t.flying:
             return
         await self._cancel_mission()
+        self._disarm()
         self.mode, self.target = "landing", None
         self._start(self._m_land())
 
@@ -419,6 +732,7 @@ class Controller:
             raise SafetyError("BUSY", "이륙 중입니다. 잠시 뒤 다시 보내 주세요")
         z = self._default_z(t)
         await self._cancel_mission()
+        self._disarm()
         self.mode, self.target = "returning", (self.s.home_x_cm, self.s.home_y_cm)
         self._start(self._m_return_home(z))
 
@@ -441,6 +755,7 @@ class Controller:
         check_battery(self.s, t.battery_pct)
         self.note_alive()
         await self._cancel_mission()
+        self._disarm()
         self.mode, self.target = "following", None
         self._start(self._m_follow())
 
@@ -452,6 +767,7 @@ class Controller:
         task, self._task = self._task, None
         if task and not task.done():
             task.cancel()
+        self._disarm()
         await self.b.emergency()
         self.mode = "emergency"
         self.target = None
@@ -470,6 +786,22 @@ class Controller:
         if not settled:
             raise SafetyError("BUSY", "착지 상태나 호버링 중에만 카메라를 바꿀 수 있습니다")
         self.vision_link.set_mode(mode)
+
+    async def _c_set_incident_mode(self, msg: dict) -> None:
+        """사건 경보 모드 전환 (v0.10, api.md 15.1). 착지·호버링 중에만 (카메라 전환과 같은 조건)."""
+        mode = msg.get("mode")
+        if mode not in INCIDENT_MODES:
+            raise SafetyError("BAD_REQUEST", f"mode는 {' | '.join(INCIDENT_MODES)} 중 하나여야 합니다")
+        t = self.b.telemetry()
+        settled = self.mode in ("idle", "hovering") or (self.mode == "emergency" and not t.flying)
+        if not settled:
+            raise SafetyError("BUSY", "착지 상태나 호버링 중에만 경보 모드를 바꿀 수 있습니다")
+        self._disarm()
+        if mode != self.incident_mode:
+            self.alerted_tags.clear()   # 다른 모드로 바뀔 때만 초기화 (vision도 같은 규칙 — 같은 모드를 다시 고르면 그대로)
+        self._incident_mode = mode
+        if self.vision_link is not None and hasattr(self.vision_link, "set_incident_mode"):
+            self.vision_link.set_incident_mode(mode)
 
     # ------------------------------------------------------------------ 감시
     async def watchdog_once(self) -> None:
@@ -490,6 +822,7 @@ class Controller:
                              f"앱 연결이 {self.s.limits.link_timeout_s:g}초 이상 끊겨 자동 착륙합니다")
             async with self._lock:
                 await self._cancel_mission()
+                self._disarm()
                 self.mode, self.target = "landing", None
                 self._start(self._m_land())
 
@@ -507,6 +840,7 @@ class Controller:
             if self.mode not in ("landing", "emergency", "idle"):
                 async with self._lock:
                     await self._cancel_mission()
+                    self._disarm()
                     self.mode, self.target = "idle", None
                 await self.event("warn", "DRONE_LANDED_ITSELF",
                                  "드론이 스스로 착륙했습니다 (배터리 부족·명령 끊김·충돌 등). 상태를 확인하세요")

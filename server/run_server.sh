@@ -3,5 +3,5 @@
 # 사용법: server/run_server.sh [mock|sim|real] [--vision] [--car ble|mock|off]   (생략하면 config/settings.toml 값)
 cd "$(dirname "$0")" || exit 1
 source ../tools/mac/common.sh
-ensure_venv "$PWD" "bleak" || { pause_exit 1; }
+ensure_venv "$PWD" "bleak, openai" || { pause_exit 1; }
 .venv/bin/python run_server.py "$@"

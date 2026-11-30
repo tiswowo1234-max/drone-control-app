@@ -39,7 +39,7 @@ class MockBackend(DroneBackend):
         self._vel = (0.0, 0.0, 0.0, 0.0)   # set_velocity (앞, 오른쪽, 위 cm/s, 시계 °/s) — 드론 기준
         self._vel_t = time.monotonic()
         if self.cfg.pos_source == "vision":
-            self.vision = VisionProvider(_MockPoseProvider(self), settings.vision.stale_s)
+            self.vision = VisionProvider(_MockPoseProvider(self), settings.vision.stale_s, jump=settings.vision)
 
     # --- 내부 ---
     def _drain(self) -> None:
@@ -144,6 +144,16 @@ class MockBackend(DroneBackend):
             raise BackendError("비행 중이 아닙니다")
         self._integrate_velocity()
         self._vel = (float(fwd_cm_s), float(right_cm_s), float(up_cm_s), float(yaw_deg_s))
+
+    async def rotate_by(self, deg: float) -> None:
+        self._require()
+        if not self.flying:
+            raise BackendError("비행 중이 아닙니다")
+        self._integrate_velocity()
+        self._vel = (0.0, 0.0, 0.0, 0.0)
+        await asyncio.sleep(abs(deg) / self.cfg.yaw_speed_deg_s / self.cfg.time_scale)
+        for p in (self.pose, self.truth):
+            p.yaw_deg = (p.yaw_deg + deg) % 360.0
 
     async def hover(self) -> None:
         self._require()  # 이동은 컨트롤러가 작업을 cancel해서 이미 멈춘 상태

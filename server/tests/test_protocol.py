@@ -23,7 +23,7 @@ def make_client(settings):
 def test_config_first_then_state(settings):
     with make_client(settings) as client, client.websocket_connect("/ws") as ws:
         cfg = ws.receive_json()
-        assert cfg["type"] == "config" and cfg["api_version"] == "0.8"
+        assert cfg["type"] == "config" and cfg["api_version"] == "0.10"
         assert cfg["map"] == {"width_cm": 250, "height_cm": 250}
         assert cfg["home"] == {"x_cm": 153.2, "y_cm": 70.2}
         assert set(cfg["limits"]) == {"max_radius_cm", "min_alt_cm", "max_alt_cm", "default_alt_cm",
@@ -33,7 +33,10 @@ def test_config_first_then_state(settings):
         assert ws.receive_json() == {"type": "incidents", "items": []}  # v0.7: config 바로 다음
         st = recv_until(ws, "state")
         assert set(st) == {"type", "ts", "connected", "flying", "mode", "pos", "pos_source", "target",
-                           "battery_pct", "vision"}
+                           "battery_pct", "vision", "incident_mode"}
+        assert st["incident_mode"] == "border"                       # v0.10 (15장)
+        assert cfg["incident_modes"] == ["border", "slot", "tag"]
+        assert [t["id"] for t in cfg["alert_tags"]] == [0, 4, 16, 19]
         assert st["vision"] == {"mode": "tt_down", "bridge_connected": False, "bridge_mode": None,
                                 "camera_ok": None, "video_live": False}
         assert st["mode"] == "idle" and st["target"] is None

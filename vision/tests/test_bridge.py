@@ -50,7 +50,8 @@ def test_tracker_reset_discards_state(settings, scene):
 
 
 def test_switch_mode_replaces_everything(settings):
-    b = make_bridge(settings)
+    import dataclasses
+    b = make_bridge(dataclasses.replace(settings, method="slot"))   # 호버링 기록은 슬롯 촬영에만 있다 (v0.9 기본은 border)
     try:
         b.switch_mode("tt_down", first=True)
         first_src = b.source

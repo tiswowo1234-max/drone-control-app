@@ -10,3 +10,5 @@ bleak>=0.22
 # sim 백엔드 전용 (가짜 djitellopy가 import함). 설치가 안 되면 생략해도 서버는 동작한다.
 numpy
 opencv-python
+# (v0.9) 사건 사진 AI 판별 ([incident] detect_backend = "openai") — 조원 LLM_detects와 같은 OpenAI SDK
+openai>=2.0

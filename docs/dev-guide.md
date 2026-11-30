@@ -1,16 +1,17 @@
 # 개발자 가이드 — 구조 · 확장 지점 · 다음 작업 안내
 
-**2026-11-25 기준.** 이 저장소에 코드를 더할 사람을 위한 안내서입니다. 다음 작업은 두 가지입니다.
+**2026-11-25 기준 (2026-11-30 검은 테두리 사진 확인 추가 → [12장](#12-검은-테두리-사진-확인--llm-판별-v09)).** 이 저장소에 코드를 더할 사람을 위한 안내서입니다. 다음 작업은 두 가지입니다.
 - **UGV 추종 병합:** 드론이 지상 로봇(UGV)을 따라가는 코드를 병합합니다. → [8장](#8-ugv-추종-병합-안내)
 - **시뮬레이터 + 앱 통합:** Unity 시뮬레이터와 앱을 합칩니다. → [9장](#9-시뮬레이터--앱-통합-안내)
 
 | 알고 싶은 것 | 볼 문서 |
 |---|---|
 | 프로젝트 소개·실행 방법 | [README.md](../README.md) |
-| 메시지·HTTP·WebSocket 형식 (**기준 문서**) | [docs/api.md](api.md) v0.7 |
+| 메시지·HTTP·WebSocket 형식 (**기준 문서**) | [docs/api.md](api.md) v0.9 |
 | 조정 가능한 모든 숫자 | [config/settings.toml](../config/settings.toml) |
 | 진척·시험 결과·남은 일 | [docs/progress.md](progress.md) |
 | 결정과 그 근거 (날짜순) | [docs/decisions.md](decisions.md) |
+| 사건 경보 모드 실물 시험 인수인계 | [docs/handover-incident-modes.md](handover-incident-modes.md) |
 | 서버 실행·동작 규칙 | [server/README.md](../server/README.md) |
 | 위치 인식 연결 프로그램 | [vision/README.md](../vision/README.md) |
 | 앱 코드 | [app/README.md](../app/README.md) |
@@ -41,6 +42,7 @@
 | `GET /incidents/{id}/photo.jpg` | 앱 ← 서버 | JPEG | 10.1 |
 | `POST /vision/pose` | 연결 프로그램 → 서버 | JSON, **m 단위** | 7장 |
 | `POST /vision/incident` | 연결 프로그램 → 서버 | JSON + base64 사진 | 9장 |
+| `POST /vision/photo_rel` | 연결 프로그램 → 서버 | 드론 기준 검은 테두리 사진 위치 (m) | 14.2 |
 | `ws /vision/video` | 연결 프로그램 ⇄ 서버 | JPEG ↑ / `vision_mode`·`drone_state` ↓ | 8·11장 |
 | `GET /sim/truth` | 연결 프로그램 ← 서버 | 시험용 참값 위치 (mock/sim) | 12장 |
 | `GET /` | 누구나 | 서버 상태 확인 | — |
@@ -95,7 +97,7 @@
 |---|---|
 | `settings.py` | `settings.toml`을 읽어 dataclass(`Settings`, `Limits`, `TelloCfg`, `AlignCfg` …)로 만들고 검증합니다. |
 | `app.py` | FastAPI 엔드포인트, 앱 연결 관리(`Hub`: 명령권 앱), 상태 push 루프, 드론 재연결 루프, `make_config_message` |
-| `controller.py` | **명령 처리의 중심.** 안전 검사, `mode` 관리, 미션(asyncio Task), 감시 루프(앱 끊김·배터리·자체 착륙), 초기 정렬 `_align` |
+| `controller.py` | **명령 처리의 중심.** 안전 검사, `mode` 관리, 미션(asyncio Task), 감시 루프(앱 끊김·배터리·자체 착륙), 초기 정렬 `_align`, 차 따라가기 `_m_follow`, 사진 확인 `_m_inspect`(v0.9) |
 | `safety.py` | `check_target`(경계·반경·고도·금지 구역), `check_battery`, `clamp_alt`. 실패하면 `SafetyError(code, message)` |
 | `positioning.py` | 위치 공급자(`PositionProvider`), 좌표계 변환(`DroneFrame`/`SimFrame`) |
 | `backends/base.py` | 드론 백엔드 인터페이스 `DroneBackend` |
@@ -103,7 +105,8 @@
 | `backends/tello.py` | sim·real 공통. 지도 목표를 `go` 구간으로 나누고, 목표를 바라보고, 유지 신호·자체 착륙 감지·방향 보정을 합니다. |
 | `backends/sim.py`, `real.py` | 가짜 djitellopy / 진짜 djitellopy 연결, 위치 공급자 선택 |
 | `vision_link.py` | 위치 추적 모드(esp32/tt_down), 연결 프로그램 상태, 영상 중계(`VideoRelay`), `drone_state` 전달 |
-| `incidents.py` | 사건 보고 검사·중복 판정·메모리 보관 |
+| `incidents.py` | 사건 보고 검사·중복 판정·메모리 보관, AI 판별 상태(`set_detection`) |
+| `detector.py` | (v0.9) AI(LLM) 판별: 조원 `LLM_detects`(OpenAI) 이식, 가짜 판별기. 출처 `SOURCE_LLM.md` |
 | `tags.py` | AprilTag 배치 읽기(연결 프로그램과 같은 파일), `nearest_tag` |
 | `models.py` | `Pose`, `Telemetry`, `BackendError` |
 | `serve.py`, `../run_server.py` | 실행 진입점, 로그 파일 |
@@ -132,7 +135,7 @@
 - **새 비행 동작은 "미션 하나 = async 함수 하나"로 만들면** 취소·우선순위·실패 알림을 그대로 물려받습니다.
 
 ### 4.3 `mode` 값
-`idle` → `taking_off`(이륙·초기 정렬 중) → `hovering` ⇄ `moving` / `returning` → `landing` → `idle`. 비상정지는 `emergency`.
+`idle` → `taking_off`(이륙·초기 정렬 중) → `hovering` ⇄ `moving` / `returning` / `following`(v0.8) / `inspecting`(v0.9) → `landing` → `idle`. 비상정지는 `emergency`.
 - 앱은 이 값으로 버튼을 켜고 끕니다.
 - 새 동작(예: 추종)을 넣을 때 **새 mode 값을 만들면 앱과 명세도 고쳐야 합니다**(`FLIGHT_MODES`, api.md 3.2, 앱 `protocol.dart`·`map_screen.dart`).
 
@@ -161,7 +164,8 @@
 | `bridge/app.py` | 본체 `Bridge`. 스레드 구성: 입력 · 처리(위치 계산 → POST, 슬롯 촬영) · 영상 송신 · HTTP |
 | `bridge/sources.py` | 입력: 합성 카메라, XIAO MJPEG, TT UDP H.264(ffmpeg), 파일. **최신 한 장만** 보관합니다(`LatestFrame`). |
 | `bridge/localizers.py` | 모드별 위치 계산. 조원 코드를 부르고, 화면 가운데 영역 태그만 쓰고, 기울기·높이를 검사하고, yaw를 바꿉니다. 결과는 `PoseResult`입니다. |
-| `bridge/slots.py` | 슬롯 촬영(호버링 중 슬롯 영역을 잘라 펴기) / 조원 사진 찾기 |
+| `bridge/slots.py` | 슬롯 촬영(호버링 중 슬롯 영역을 잘라 펴기, 2026-11-30 꺼 둠) / 조원 사진 찾기 |
+| `bridge/border.py` | (v0.9) 검은 테두리 사진 찾기·드론 기준 위치·안쪽 사진 펴기 |
 | `bridge/geometry.py` | 좌표·투영·yaw 변환 |
 | `bridge/server_link.py` | HTTP 송신 큐, `ws /vision/video` 연결 |
 | `bridge/synthetic.py` | 합성 카메라 |
@@ -333,3 +337,18 @@ state.ugv {x_cm, y_cm, yaw_deg, age_s} ◀────────────�
 - 공개 저장소입니다. API 키, `.env`, 조원 동의 없는 작업물(시뮬레이터 빌드 등), 로그(`server/logs`, `vision/logs`)는 올리지 않습니다.
 - 결정·실측 결과는 `docs/decisions.md` 맨 위에 한 줄 추가합니다. 현재 상태가 바뀌면 `CLAUDE.md` "현재 상태"와 `docs/progress.md`를 고칩니다.
 - 사용자와 문서는 한국어로, 초보자도 따라 할 수 있게 씁니다.
+
+## 12. 사건 경보 모드 3가지 (v0.10) + 검은 테두리 사진 확인 (v0.9)
+- 앱 설정에서 `border`(mode 1, LLM) / `slot`(mode 2) / `tag`(mode 3) 선택 → `cmd set_incident_mode` → `Controller._c_set_incident_mode` → `VisionLink.set_incident_mode`(연결 프로그램에 `incident_mode`). 지금 값은 `Controller.incident_mode`, `state.incident_mode`. 명세 15장.
+- mode 3: vision이 경보 태그를 보면 `POST /vision/incident`(`method: "tag"`, `tag_id`) → `app.py`가 모드·번호·중복(`Controller.alerted_tags`)을 보고 사건 + `TAG_ALERT` → `Controller.on_tag_alert`가 `moving`·`returning`·`following`이면 미션 취소 + 호버링. 시험 `server/tests/test_modes.py`.
+- LLM은 `method == "border"` 사건만(`app.py`).
+
+- 명세: api.md 14장. 설정: `[inspect]`, `[incident] method = "border"`·`detect`·`llm_*`, 합성 카메라용 `[[demo_photos]]`.
+- 흐름: `goto`가 감지를 켬(`Controller.inspect_armed`) → vision `border.py`가 테두리를 찾아 `POST /vision/photo_rel` →
+  `Controller.on_photo_relative`가 `trigger_min_obs`번 보면 출동 미션을 취소하고 `_m_inspect` 시작 →
+  `_inspect_align`(rc 수평·상하 속도 + `rotate_by` 회전, 따라가기와 같은 지연 보정) → `_inspect_capture`(`VisionLink.request_capture` → vision이 `capture_id`로 사건 보고 → `on_incident`) → `_climb_to` 비행 고도.
+- AI 판별: `app.py` `run_detection`이 사건마다 뒤에서 `detector.detect` → `incidents.set_detection` → 앱 `incident_update`. 판별 실패는 비행과 무관하다.
+- 촬영 높이 `inspect_alt_cm`: 바깥 17×23cm가 화면 `fill_frac`을 채우는 높이와 `min_alt_cm`(30, TT 바닥 센서 하한) 중 큰 값.
+- 사진은 테두리로 위아래를 알 수 없다 → LLM이 내용으로 판단한다(프롬프트에 단락 추가). vision은 지도 위쪽 쪽을 위로 세워 자르지만 거꾸로일 수 있다.
+- 시험: `server/tests/test_inspect.py`(가짜 드론 + 가짜 카메라 + 가짜 연결 프로그램), `vision/tests/test_border.py`.
+- 실물에서 먼저 확인할 것: `[real] rc_per_cm_s`(따라가기와 같음), 테두리 감지 오검출(지도 건물·태그), 30cm 호버링 안정성, 회전 방향 부호.

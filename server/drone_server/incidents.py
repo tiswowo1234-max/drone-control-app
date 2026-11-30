@@ -4,6 +4,8 @@ vision/ 연결 프로그램이 POST /vision/incident로 사진을 보내면 여�
 - 최근 [incident] keep개만 기억한다 (사진 포함). 서버를 다시 켜면 비어 있다.
 - 같은 슬롯(또는 슬롯이 없으면 same_place_m 안의 위치)이 dedup_s초 안에 다시 오면 중복.
   두 카메라 모드의 성능 비교를 위해 **모드가 다르면 중복으로 보지 않는다.**
+  (v0.9) 서버가 요청한 촬영(capture_id 있음, api.md 14.3)은 중복 판정을 하지 않는다.
+- (v0.9) AI 판별 상태 detection_status: off / pending / done / failed. 결과는 set_detection으로 채운다 (14.5).
 """
 from __future__ import annotations
 
@@ -146,9 +148,19 @@ class IncidentStore:
         detection = body.get("detection")
         if detection is not None and not isinstance(detection, dict):
             raise IncidentError("BAD_REQUEST", "detection은 객체 또는 null이어야 합니다")
+        capture_id = body.get("capture_id")
+        if capture_id is not None and (not isinstance(capture_id, str) or not capture_id or len(capture_id) > 64):
+            raise IncidentError("BAD_REQUEST", "capture_id는 문자열(64자 이하) 또는 null이어야 합니다")
+
+        tag_id = body.get("tag_id")
+        if tag_id is not None and (isinstance(tag_id, bool) or not isinstance(tag_id, int) or tag_id < 0):
+            raise IncidentError("BAD_REQUEST", "tag_id는 0 이상 정수 또는 null이어야 합니다")
+        if method == "tag" and tag_id is None:
+            raise IncidentError("BAD_REQUEST", "method가 tag이면 tag_id가 필요합니다")
 
         now = self._clock()
-        dup = self._find_duplicate(now, slot, mode, pos)
+        # 촬영 요청(capture_id)·경보 태그(tag, 중복은 컨트롤러가 태그 번호로 판단)는 위치로 중복을 보지 않는다
+        dup = None if (capture_id is not None or method == "tag") else self._find_duplicate(now, slot, mode, pos)
         if dup is not None:
             self.duplicates += 1
             return dup, True
@@ -167,11 +179,29 @@ class IncidentStore:
             "mode": mode,
             "method": method,
             "detection": detection,
+            "detection_status": "done" if detection is not None else "off",
+            "detection_error": None,
+            "capture_id": capture_id,
+            "tag_id": tag_id,
         }
         inc = Incident(inc_id, now, data, photo)
         self._items.appendleft(inc)
         self.total += 1
         return inc, False
+
+    def get(self, inc_id: str) -> Incident | None:
+        return next((i for i in self._items if i.id == inc_id), None)
+
+    def set_detection(self, inc_id: str, status: str, detection: dict | None = None,
+                      error: str | None = None) -> dict | None:
+        """AI 판별 상태·결과를 바꾸고 앱에 보낼 사건(3.5 형식)을 돌려준다. 이미 잊은 사건이면 None."""
+        inc = self.get(inc_id)
+        if inc is None:
+            return None
+        inc.data["detection_status"] = status
+        inc.data["detection"] = detection
+        inc.data["detection_error"] = error
+        return inc.data
 
     def _photo(self, b64: Any) -> bytes:
         if not isinstance(b64, str) or not b64:

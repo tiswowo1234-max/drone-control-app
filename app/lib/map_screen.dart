@@ -10,7 +10,7 @@ import 'incident_screens.dart';
 import 'map_view.dart';
 import 'protocol.dart';
 import 'safety.dart';
-import 'server_address.dart';
+import 'settings_screen.dart';
 import 'video_screen.dart';
 
 /// 메인 화면: 지도 + 드론 상태 + 출동 + 제어 버튼
@@ -72,6 +72,8 @@ class _MapScreenState extends State<MapScreen> {
         final markerIssue = _marker == null ? null : checkTarget(config, _marker!);
         // 서버가 차 기능을 끈 채로 다시 연결되면 차 모드도 끈다
         final carMode = _carMode && config.car != null;
+        // v0.10 15장: 사건 경보 모드에 따라 지도에 슬롯(mode 2)·경보 태그(mode 3)를 그린다
+        final incidentMode = effectiveIncidentMode(config, st);
         return Scaffold(
           appBar: AppBar(
             title: const Text('캠퍼스 경비 드론'),
@@ -108,9 +110,10 @@ class _MapScreenState extends State<MapScreen> {
                 ),
               ),
               IconButton(
-                tooltip: '서버 주소 설정',
+                key: const Key('btn-settings'),
+                tooltip: '설정 (서버 주소·사건 경보 모드)',
                 icon: const Icon(Icons.settings),
-                onPressed: _editServerAddress,
+                onPressed: _openSettings,
               ),
             ],
           ),
@@ -134,7 +137,11 @@ class _MapScreenState extends State<MapScreen> {
                                     _marker = cm;
                                     _markerSlot = null;
                                   }),
-                          onSlotTap: (_sending || carMode) ? null : _dispatchToSlot,
+                          showSlots: incidentMode == 'slot',
+                          alertTags: incidentMode == 'tag' ? config.alertTags : const [],
+                          onSlotTap: (_sending || carMode || incidentMode != 'slot')
+                              ? null
+                              : _dispatchToSlot,
                           car: st?.car,
                           carDraft: carMode ? _carDraft : const [],
                           onMapTap: carMode ? (cm) => _addCarPoint(config, cm) : null,
@@ -142,6 +149,12 @@ class _MapScreenState extends State<MapScreen> {
                           isIncidentAcked: _c.isAcked,
                           onIncidentTap: (i) => openIncidentDetail(context, _c, i),
                         ),
+                      ),
+                      // v0.10: 지금 사건 경보 모드 (지도 왼쪽 아래, 누르면 설정 화면)
+                      Positioned(
+                        left: 8,
+                        bottom: 8,
+                        child: _incidentModeChip(st, incidentMode),
                       ),
                       // 알림은 지도 위쪽에 띄운다 (아래쪽 제어 버튼을 가리지 않도록)
                       if (_notice != null)
@@ -172,7 +185,7 @@ class _MapScreenState extends State<MapScreen> {
                 else ...[
                   if (config.visionModes.isNotEmpty) _visionPanel(config, st),
                   if (_marker != null)
-                    _dispatchPanel(config, st, markerIssue)
+                    _dispatchPanel(config, st, markerIssue, incidentMode)
                   else
                     _mainButtons(config),
                 ],
@@ -206,6 +219,16 @@ class _MapScreenState extends State<MapScreen> {
         icon: Icons.link_off,
         title: '드론(시뮬레이터)이 연결되어 있지 않습니다',
         detail: '서버는 연결됨. 드론 전원·Wi-Fi 또는 시뮬레이터 실행을 확인하세요.',
+      );
+    }
+    if (st != null && st.mode == 'inspecting') {
+      // v0.9 14장: 출동 중 검은 테두리 사진을 발견해 멈추고 정렬·하강·촬영하는 중
+      return _bannerBox(
+        key: const Key('inspecting-banner'),
+        color: Colors.purple.shade700,
+        icon: Icons.center_focus_strong,
+        title: '사진 확인 중 — 검은 테두리 사진 위에서 정렬·촬영',
+        detail: '끝나면 비행 고도로 올라가 호버링합니다. 멈추려면 정지 버튼.',
       );
     }
     return const SizedBox.shrink();
@@ -269,7 +292,8 @@ class _MapScreenState extends State<MapScreen> {
       ('서버', serverText, _c.online ? Colors.green.shade800 : Colors.red),
       ('드론', st == null ? '-' : (st.connected ? '연결됨' : '끊김'),
           st?.connected == true ? Colors.green.shade800 : Colors.red),
-      ('모드', st == null ? '-' : modeKo(st.mode), null),
+      ('모드', st == null ? '-' : modeKo(st.mode),
+          st?.mode == 'inspecting' ? Colors.purple.shade700 : null),
       (
         '위치',
         pos == null
@@ -319,6 +343,40 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  /// 사건 경보 모드 표시 (v0.10 15장). 이전 서버면 서버가 정한 방식이라 '(서버)'를 붙인다.
+  Widget _incidentModeChip(DroneState? st, String incidentMode) {
+    final color = switch (incidentMode) {
+      'slot' => Colors.indigo.shade700,
+      'tag' => Colors.red.shade700,
+      _ => Colors.purple.shade700,
+    };
+    return Material(
+      key: const Key('incident-mode-status'),
+      color: color.withValues(alpha: 0.9),
+      borderRadius: BorderRadius.circular(16),
+      elevation: 2,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: _openSettings,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.notifications_active, color: Colors.white, size: 16),
+              const SizedBox(width: 4),
+              Text(
+                '경보 ${incidentModeShort(incidentMode)}${st?.incidentMode == null ? ' (서버)' : ''}',
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   // ---------------------------------------------------------------- 출동
 
   Widget _mainButtons(AppConfig config) {
@@ -357,7 +415,8 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  Widget _dispatchPanel(AppConfig config, DroneState? st, TargetIssue? issue) {
+  Widget _dispatchPanel(
+      AppConfig config, DroneState? st, TargetIssue? issue, String incidentMode) {
     final m = _marker!;
     final ll = cmToLatLon(config, m);
     final notReady = checkDispatchReady(
@@ -375,9 +434,18 @@ class _MapScreenState extends State<MapScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-              _markerSlot != null
-                  ? '사진 슬롯 ${_markerSlot!.name} — 마커를 끌어 조정할 수 있습니다'
-                  : '마커를 끌거나 지도를 눌러 목표 지점을 정하세요 (보라색 S1~S4 = 사진 슬롯)',
+              // 안내 문장은 사건 경보 모드(v0.10 15장)에 맞춘다
+              switch (incidentMode) {
+                'slot' when _markerSlot != null =>
+                  '사진 슬롯 ${_markerSlot!.name} — 마커를 끌어 조정할 수 있습니다',
+                'slot' => '마커를 끌거나 지도를 눌러 목표 지점을 정하세요 (보라색 S1~S4 = 사진 슬롯, '
+                    '누르면 그 슬롯으로 출동)',
+                'tag' => '마커를 끌거나 지도를 눌러 목표를 정하세요. '
+                    '가는 길에 경보 태그(빨간 마름모)가 보이면 멈춰서 알립니다',
+                // v0.9 검은 테두리 사진 방식: 가는 길에 사진을 보면 서버가 알아서 멈춘다
+                _ => '마커를 끌거나 지도를 눌러 사진 쪽으로 목표를 정하세요. '
+                    '가는 길에 검은 테두리 사진이 보이면 멈춰서 사진을 찍습니다',
+              },
               key: const Key('dispatch-hint'),
               style: const TextStyle(color: Colors.black54)),
           Text(
@@ -583,6 +651,12 @@ class _MapScreenState extends State<MapScreen> {
     ));
   }
 
+  void _openSettings() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => SettingsScreen(client: _c),
+    ));
+  }
+
   void _openIncidents() {
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => IncidentListScreen(client: _c),
@@ -760,66 +834,5 @@ class _MapScreenState extends State<MapScreen> {
         ),
       ),
     );
-  }
-
-  // ---------------------------------------------------------------- 서버 주소
-
-  Future<void> _editServerAddress() async {
-    final ctl = TextEditingController(
-        text: _c.uri?.toString() ?? ServerAddress.defaultUrl);
-    String? error;
-    final url = await showDialog<String>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('서버 주소'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('중계 서버를 실행한 PC(또는 라즈베리파이)의 IP를 넣으세요.\n'
-                  '예: 192.168.0.10  →  ws://192.168.0.10:8000/ws\n'
-                  'PC 브라우저에서 같은 PC의 서버에 붙을 때는 127.0.0.1'),
-              const SizedBox(height: 12),
-              TextField(
-                key: const Key('server-url-field'),
-                controller: ctl,
-                autofocus: true,
-                keyboardType: TextInputType.url,
-                decoration: InputDecoration(
-                  border: const OutlineInputBorder(),
-                  errorText: error,
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => ctl.text = ServerAddress.defaultUrl,
-              child: const Text('기본값'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('취소'),
-            ),
-            FilledButton(
-              key: const Key('server-url-save'),
-              onPressed: () {
-                final u = ServerAddress.normalize(ctl.text);
-                if (u == null) {
-                  setLocal(() => error = '주소 형식이 올바르지 않습니다');
-                } else {
-                  Navigator.pop(ctx, u);
-                }
-              },
-              child: const Text('저장 후 연결'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (url == null) return;
-    await ServerAddress.save(url);
-    _c.connect(Uri.parse(url));
   }
 }

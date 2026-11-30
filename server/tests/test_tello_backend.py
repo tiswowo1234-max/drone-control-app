@@ -1,13 +1,14 @@
 """TelloBackend(sim/real 공통) + 시뮬레이터 좌표 보정 — Unity 없이 가짜 Tello로 검사."""
 import asyncio
 import math
+import time
 from dataclasses import replace
 
 import pytest
 
 from drone_server.backends.tello import TelloBackend, plan_step
 from drone_server.models import Pose
-from drone_server.positioning import DeadReckoningProvider, DroneFrame, SimFrame, SimTruthProvider
+from drone_server.positioning import DeadReckoningProvider, DroneFrame, SimFrame, SimTruthProvider, VisionProvider
 from drone_server.settings import SimCalibration, TelloCfg, load_settings
 
 CAL = SimCalibration(origin_x_m=35.565, origin_z_m=-35.809, scale_cm_per_m=3.504,
@@ -317,3 +318,240 @@ def test_set_velocity_sends_rc_and_moves_estimate():
         assert ("rc", 0, 0, 0, 0) in t.calls[n + 1:] and t.calls[-1] == ("land",)
         await b.close()
     asyncio.run(go())
+
+
+# ================================================================ 대답 유실 (2026-11-30 실물)
+
+class NoReplyOnceTello(FakeRcTello):
+    """정해진 명령은 드론이 실제로 수행하지만 대답만 빠진다 (djitellopy 시간 초과 예외)."""
+
+    def __init__(self, *a, drop=(), **kw):
+        super().__init__(*a, **kw)
+        self.drop = set(drop)
+
+    def _maybe_drop(self, name):
+        if name in self.drop:
+            self.drop.discard(name)
+            raise RuntimeError(f"Command '{name}' was unsuccessful for 1 tries. Latest response:\t"
+                               f"'Aborting command '{name}'. Did not receive a response after 12 seconds'")
+
+    def go_xyz_speed(self, a, b, c, speed):
+        super().go_xyz_speed(a, b, c, speed)      # 실제로는 움직였다
+        self._maybe_drop("go")
+
+    def rotate_clockwise(self, x):
+        self.calls.append(("cw", x))
+        self.yaw = (self.yaw + x) % 360
+        self._maybe_drop("cw")
+
+    def rotate_counter_clockwise(self, x):
+        self.calls.append(("ccw", x))
+        self.yaw = (self.yaw - x) % 360
+        self._maybe_drop("ccw")
+
+
+def test_move_continues_when_a_reply_is_lost():
+    async def go():
+        t = NoReplyOnceTello(drop={"go"})
+        prov = DeadReckoningProvider(Pose(0, 0, 0))
+        b = make_backend(t, prov, cfg=TelloCfg(go_axes="sim", segment_cm=50, speed_cm_s=50), frame=DroneFrame())
+        await b.connect()
+        await b.takeoff()
+        p0 = prov.pose()
+        sent = await b.move_to(p0.x_cm, p0.y_cm + 120, p0.z_cm)   # 대답이 빠진 구간이 있어도 실패하지 않고 끝까지
+        gos = [c for c in t.calls if c[0] == "go"]
+        assert sent == len(gos) >= 2
+        # 시뮬레이터 go(a=오른쪽, b=전진): 보낸 전진 합 ≈ 120cm (대답이 빠진 구간을 다시 보냈다면 더 커진다)
+        fwd = sum(c[2] for c in gos)
+        assert 100 <= fwd <= 140
+        p = prov.pose()
+        assert p.y_cm - p0.y_cm == pytest.approx(120, abs=25)   # 추정 위치도 빠진 구간을 포함
+        await b.close()
+    asyncio.run(go())
+
+
+def test_turn_continues_when_a_reply_is_lost():
+    async def go():
+        t = NoReplyOnceTello(yaw=0.0, drop={"cw"})
+        prov = DeadReckoningProvider(Pose(0, 0, 0))
+        b = make_backend(t, prov, cfg=TelloCfg(go_axes="sdk", face_target=True, face_settle_s=0.0, segment_cm=50),
+                         frame=DroneFrame())
+        await b.connect()
+        await b.takeoff()
+        p0 = prov.pose()
+        await b.move_to(p0.x_cm + 100, p0.y_cm, p0.z_cm)        # 오른쪽 목표 → 시계 90° 회전 (대답 빠짐) 후 전진
+        names = [c[0] for c in t.calls]
+        assert names.count("cw") == 1 and "go" in names         # 회전은 한 번만, 그다음 계속 이동
+        await b.close()
+    asyncio.run(go())
+
+
+def test_overdue_reply_sends_keepalive_while_waiting():
+    t = FakeRcTello()
+    b = make_backend(t, DeadReckoningProvider(Pose(0, 0, 0)),
+                     cfg=TelloCfg(go_axes="sdk", keepalive_s=5.0, stuck_keepalive_s=10.0), frame=DroneFrame())
+    b._cmd, b._flying = t, True
+    b._in_flight = 1
+    b._cmd_started_t = time.monotonic() - 3.0
+    b._maybe_keepalive()
+    assert ("rc", 0, 0, 0, 0) not in t.calls                  # 3초: 아직 정상 대기
+    b._cmd_started_t = time.monotonic() - 11.0
+    b._maybe_keepalive()
+    assert t.calls[-1] == ("rc", 0, 0, 0, 0)                  # 11초째 대답 없음 → 기다리는 중에도 보냄
+    n = len(t.calls)
+    b._maybe_keepalive()
+    assert len(t.calls) == n                                  # 곧바로 또 보내지는 않음 (keepalive_s 간격)
+    b._stuck_ka_at -= 6.0
+    b._maybe_keepalive()
+    assert len(t.calls) == n + 1
+    b2 = make_backend(t, DeadReckoningProvider(Pose(0, 0, 0)), cfg=TelloCfg(go_axes="sdk", keepalive_s=5.0),
+                      frame=DroneFrame())
+    b2._cmd, b2._flying, b2._in_flight, b2._cmd_started_t = t, True, 1, time.monotonic() - 30
+    b2._maybe_keepalive()
+    assert len(t.calls) == n + 1                              # 끄면(0) 보내지 않음 (sim 기본)
+
+
+# ================================================================ 씹힌 명령 한 번 더 (수행 안 됐을 때만)
+
+class LostCmdTello(FakeRcTello):
+    """명령이 '씹힘'(드론이 수행 안 하고 대답도 없음) 또는 '대답만 빠짐'(수행은 함)을 흉내.
+    sdk 축(go x=전진, y=왼쪽), 지도와 같은 좌표(yaw 0 = 지도 위쪽)에서 위치(tx, ty)를 움직이고 카메라 위치를 보낸다."""
+
+    def __init__(self, vision=None, swallow=(), reply_lost=(), **kw):
+        super().__init__(**kw)
+        self.vision, self.swallow, self.reply_lost = vision, list(swallow), list(reply_lost)
+        self.tx, self.ty = 100.0, 100.0
+
+    def _fail(self, name):
+        time.sleep(0.6)   # 실제로는 대답을 12초 기다린 뒤 실패한다 — 그동안 상태(방향 센서)가 새로 들어온다
+        raise RuntimeError(f"Command '{name}' was unsuccessful for 1 tries. Latest response:\t"
+                           f"'Aborting command '{name}'. Did not receive a response after 12 seconds'")
+
+    def _camera(self):
+        if self.vision is not None:
+            self.vision.submit(self.tx, self.ty, self.yaw)
+
+    def _do(self, name, action):
+        if name in self.swallow:          # 씹힘: 수행 안 함
+            self.swallow.remove(name)
+            self.calls.append((name + "-swallowed",))
+            self._camera()
+            self._fail(name)
+        action()
+        self._camera()
+        if name in self.reply_lost:       # 수행했지만 대답만 빠짐
+            self.reply_lost.remove(name)
+            self._fail(name)
+
+    def go_xyz_speed(self, x, y, z, speed):
+        def act():
+            self.calls.append(("go", x, y, z))
+            r = math.radians(self.yaw)
+            fwd, right = x, -y
+            self.tx += fwd * math.sin(r) + right * math.cos(r)
+            self.ty += fwd * math.cos(r) - right * math.sin(r)
+            self.h += z
+        self._do("go", act)
+
+    def rotate_clockwise(self, deg):
+        self._do("cw", lambda: (self.calls.append(("cw", deg)), setattr(self, "yaw", (self.yaw + deg) % 360)))
+
+    def rotate_counter_clockwise(self, deg):
+        self._do("ccw", lambda: (self.calls.append(("ccw", deg)), setattr(self, "yaw", (self.yaw - deg) % 360)))
+
+
+def _lost_backend(t, provider, **cfg):
+    return make_backend(t, provider, cfg=TelloCfg(go_axes="sdk", segment_cm=50, speed_cm_s=50, face_settle_s=0.0, **cfg),
+                        frame=DroneFrame())
+
+
+def test_swallowed_turn_is_sent_again_once(caplog):
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        t = LostCmdTello(swallow=["cw"], yaw=0.0)
+        b = _lost_backend(t, DeadReckoningProvider(Pose(0, 0, 0)), face_target=True)
+        await b.connect()
+        await b.takeoff()
+        p0 = b.provider.pose()
+        await b.move_to(p0.x_cm + 100, p0.y_cm, p0.z_cm)       # 오른쪽 목표 → cw 90 (첫 번째 씹힘)
+        names = [c[0] for c in t.calls]
+        assert names.count("cw-swallowed") == 1 and names.count("cw") == 1   # 한 번 더 보내 실제로 한 번 돎
+        assert t.yaw == pytest.approx(90, abs=1)
+        await b.close()
+    asyncio.run(go())
+    assert "방향이 그대로 → 한 번 더 보냅니다" in caplog.text
+
+
+def test_turn_with_only_reply_lost_is_not_sent_again(caplog):
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        t = LostCmdTello(reply_lost=["cw"], yaw=0.0)
+        b = _lost_backend(t, DeadReckoningProvider(Pose(0, 0, 0)), face_target=True)
+        await b.connect()
+        await b.takeoff()
+        p0 = b.provider.pose()
+        await b.move_to(p0.x_cm + 100, p0.y_cm, p0.z_cm)
+        assert [c[0] for c in t.calls].count("cw") == 1          # 돌았으니 다시 보내지 않음 (두 번 돌기 방지)
+        assert t.yaw == pytest.approx(90, abs=1)
+        await b.close()
+    asyncio.run(go())
+    assert "방향이 바뀌어 돌았다고 보고" in caplog.text
+
+
+@pytest.mark.parametrize("lost", ["swallow", "reply_lost"])
+def test_inspect_rotate_by_uses_the_same_lost_reply_check(lost, caplog):
+    """사진 확인 회전(rotate_by, api.md 14.3)도 대답이 빠지면 방향 센서로 확인: 씹혔으면 한 번 더, 돌았으면 다시 안 보냄."""
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        t = LostCmdTello(yaw=0.0, **{lost: ["ccw"]})
+        b = _lost_backend(t, DeadReckoningProvider(Pose(0, 0, 0)))
+        await b.connect()
+        await b.takeoff()
+        await b.rotate_by(-30.0)
+        assert [c[0] for c in t.calls].count("ccw") == 1     # 실제로 딱 한 번 돎
+        assert t.yaw == pytest.approx(330, abs=1)
+        await b.close()
+    asyncio.run(go())
+    assert ("한 번 더 보냅니다" in caplog.text) == (lost == "swallow")
+
+
+def test_swallowed_move_is_sent_again_when_camera_shows_no_motion(caplog):
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        v = VisionProvider(DeadReckoningProvider(Pose(100, 100, 0)), 1.0)
+        t = LostCmdTello(vision=v, swallow=["go"])
+        b = _lost_backend(t, v, face_target=False)
+        await b.connect()
+        await b.takeoff()
+        t._camera()
+        await b.move_to(100, 200, 0)                            # 위로 100cm (첫 구간 씹힘)
+        gos = [c for c in t.calls if c[0] == "go"]
+        assert [c for c in t.calls if c[0] == "go-swallowed"] == [("go-swallowed",)]
+        assert sum(c[1] for c in gos) == pytest.approx(100, abs=20)   # 씹힌 구간을 다시 보내 결국 100cm
+        assert t.ty == pytest.approx(200, abs=20)
+        await b.close()
+    asyncio.run(go())
+    assert "한 번 더 보냅니다" in caplog.text
+
+
+def test_move_with_only_reply_lost_is_not_sent_again(caplog):
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        v = VisionProvider(DeadReckoningProvider(Pose(100, 100, 0)), 1.0)
+        t = LostCmdTello(vision=v, reply_lost=["go"])
+        b = _lost_backend(t, v, face_target=False)
+        await b.connect()
+        await b.takeoff()
+        t._camera()
+        await b.move_to(100, 200, 0)
+        gos = [c for c in t.calls if c[0] == "go"]
+        assert sum(c[1] for c in gos) == pytest.approx(100, abs=20)   # 다시 보냈다면 150cm 이상
+        assert t.ty == pytest.approx(200, abs=20)
+        await b.close()
+    asyncio.run(go())
+    assert "움직여 갔다고 보고" in caplog.text and "한 번 더" not in caplog.text

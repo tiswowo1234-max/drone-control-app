@@ -103,6 +103,9 @@ class CarTracker:
         self.anchor: OdomToMap | None = None
         self.anchor_at: float | None = None
         self.anchor_lost_reason: str | None = None   # 기준점을 버렸으면 이유 (이벤트용, 한 번 읽으면 지움)
+        self.anchor_kind: str | None = None          # "start"(정문에 놓고 켬) | "vision"(드론이 봄)
+        self.start_note: tuple[str, str, str] | None = None   # 정문 기준점 알림 (level, code, message), 한 번 읽으면 지움
+        self._start_checked = False                   # 서버를 켠 뒤 첫 STATUS에서 한 번만 본다
         self._reset_pose: tuple[float, float, float] | None = None   # 원점 재설정을 기다리는 중: 그때의 지도 자세
 
     # ------------------------------------------------ 서버가 보낸 RESET_ODOM (경로마다)
@@ -131,9 +134,31 @@ class CarTracker:
         if self.odom is not None and self.anchor is not None:
             jump = math.hypot(x_mm - self.odom[0], y_mm - self.odom[1])
             if jump > self.cfg.odom_jump_mm:   # 차 재부팅·원점 재설정 → 옛 기준점은 틀린다
-                self.anchor = self.anchor_at = None
+                self.anchor = self.anchor_at = self.anchor_kind = None
                 self.anchor_lost_reason = f"차 엔코더 위치가 갑자기 {jump:.0f}mm 바뀌었습니다 (차 재시작?)"
         self.odom = (x_mm, y_mm, theta_deg)
+        self._maybe_start_anchor(x_mm, y_mm, theta_deg)
+
+    def _maybe_start_anchor(self, x_mm: float, y_mm: float, theta_deg: float) -> None:
+        """서버를 켠 뒤 첫 STATUS: 차가 켜진 자리(엔코더 원점 근처)에 있으면 그 자리를 [car] start_cm·start_yaw_deg로 본다.
+        드론이 차를 못 봐도 경로 주행을 할 수 있게 (2026-11-30). 드론이 차를 보면 그 위치로 바로잡힌다.
+        한 번만 본다: 나중에 차가 재시작해 엔코더가 0이 돼도, 차가 정문에 있다는 보장이 없으므로 다시 잡지 않는다."""
+        c = self.cfg
+        if self._start_checked or not c.start_auto:
+            return
+        self._start_checked = True
+        if self.anchor is not None:
+            return
+        sx, sy = c.start_cm
+        if math.hypot(x_mm, y_mm) <= c.start_odom_tol_mm:
+            self.anchor = OdomToMap.from_pair(sx, sy, c.start_yaw_deg, x_mm, y_mm, theta_deg)
+            self.anchor_at, self.anchor_kind = self._clock(), "start"
+            self.start_note = ("info", "CAR_START_POSITION",
+                               f"차 위치를 출발 지점({sx:g}, {sy:g}) cm, 방향 {c.start_yaw_deg:g}°로 잡았습니다 — 드론 없이 경로 주행 가능")
+        else:
+            self.start_note = ("warn", "CAR_START_SKIPPED",
+                               f"차가 켜진 뒤 이미 {math.hypot(x_mm, y_mm):.0f}mm 움직여 출발 지점 위치를 잡지 않았습니다 — "
+                               "차를 출발 지점에 놓고 다시 켜거나 드론으로 차를 인식하세요")
 
     def on_vision(self, x_cm: float, y_cm: float, yaw_deg: float) -> bool:
         """드론 인식 한 번. 엔코더 값이 있으면 기준점을 새로 잡는다. 처음 잡았으면 True."""
@@ -143,7 +168,7 @@ class CarTracker:
             return False
         first = self.anchor is None
         self.anchor = OdomToMap.from_pair(x_cm, y_cm, yaw_deg, *self.odom)
-        self.anchor_at = now
+        self.anchor_at, self.anchor_kind = now, "vision"
         return first
 
     def seen_age_s(self) -> float | None:
@@ -161,8 +186,15 @@ class CarTracker:
     def route_anchor(self) -> OdomToMap:
         """경로를 엔코더 좌표로 바꿀 기준점. 없거나 너무 오래됐으면 SafetyError."""
         if self.anchor is None or self.odom is None:
-            raise SafetyError("CAR_NO_POSITION", "드론이 아직 차를 인식하지 못했습니다. 드론을 차 위로 보내 태그를 보게 하세요")
+            how = "차를 출발 지점에 놓고 켜거나(서버를 켠 뒤 처음 연결될 때 잡음), " if self.cfg.start_auto else ""
+            raise SafetyError("CAR_NO_POSITION", f"차 위치를 모릅니다. {how}드론을 차 위로 보내 태그를 보게 하세요")
         age = self._clock() - (self.anchor_at or 0.0)
+        if self.anchor_kind == "start":
+            limit = self.cfg.start_anchor_max_s
+            if limit > 0 and age > limit:
+                raise SafetyError("CAR_POSITION_OLD", f"출발 지점 기준 위치가 {age:.0f}초 지나 믿기 어렵습니다 "
+                                                      f"(최대 {limit:g}초). 드론으로 차를 인식하세요")
+            return self.anchor
         if age > self.cfg.route_anchor_max_s:
             raise SafetyError("CAR_POSITION_OLD", f"드론이 차를 마지막으로 본 지 {age:.0f}초가 지나 위치를 믿기 어렵습니다 "
                                                   f"(최대 {self.cfg.route_anchor_max_s:g}초). 드론으로 차를 다시 보세요")
@@ -779,6 +811,10 @@ class CarController:
                 self.drive_at = None
                 await self.event("error", "CAR_DISCONNECTED", "차와 연결이 끊겼습니다")
         self._was_connected = c
+        note = self.tracker.start_note
+        if note:
+            self.tracker.start_note = None
+            await self.event(*note)
         reason = self.tracker.anchor_lost_reason
         if reason:
             self.tracker.anchor_lost_reason = None
