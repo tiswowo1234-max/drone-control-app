@@ -46,7 +46,8 @@ class AppConfig {
   /// 예: `["esp32", "tt_down"]`. 비어 있으면(이전 서버) 전환 버튼을 숨긴다.
   final List<String> visionModes;
 
-  /// 사건 사진 슬롯 S1~S4 (docs/api.md v0.7 3.1·9장)
+  /// 사건 사진 슬롯 S1~S4 (docs/api.md v0.7 3.1·9장).
+  /// (v0.9) 검은 테두리 사진 방식(기본)이면 서버가 빈 목록을 보낸다 → 지도에 슬롯을 그리지 않는다.
   final List<PhotoSlot> photoSlots;
 
   /// 차(UGV) 제어 설정 (v0.8 13장). null이면 서버에 차 기능이 없음 → 차 버튼을 숨긴다.
@@ -79,6 +80,9 @@ class AppConfig {
       neLon: 127.3667739,
     ),
     backend: 'unknown',
+    // v0.9: 기본 사건 방식이 검은 테두리 사진(`[incident] method = "border"`)이라 슬롯이 없다.
+    // 서버가 `slot` 방식이면 config 메시지로 S1~S4를 보내 준다.
+    photoSlots: [],
   );
 
   /// 서버 `config` 메시지(docs/api.md 3.1) → 설정값.

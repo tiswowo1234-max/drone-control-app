@@ -168,6 +168,24 @@ config → 지도 밖 좌표 거부(OUT_OF_BOUNDS) → confirm 없는 비상정�
   합성 카메라는 실제 위치로 화면을 그리므로, 위치 인식이 틀려도 실제 위치가 그 틀린 값으로 끌려가지 않는다.
 - 사건·사진은 메모리에만 둔다(최근 `[incident] keep`개). 서버를 다시 켜면 사라진다.
 
+## 3-2. 검은 테두리 사진 확인 + AI 판별 (v0.9, 2026-11-30) — 실물 미시험
+S1~S4 슬롯 촬영 대신 쓰는 기본 방식입니다(`[incident] method = "border"`, 명세 docs/api.md 14장).
+1. 앱에서 지도 위 사진 자리로 **출동**합니다. 출동 명령을 보낸 뒤에만 사진 감지가 켜집니다(출동당 한 장).
+2. 비행 중 연결 프로그램(vision)이 검은 테두리(바깥 17×23cm)를 보면 서버가 출동을 멈추고 `PHOTO_FOUND`를 알립니다. 앱 상태는 '사진 확인 중'(`inspecting`).
+3. 서버가 `rc` 속도로 사진 중심 위에 맞추고, 사진 긴 변에 기수를 맞춰 돌고(`cw`/`ccw`), 촬영 높이(지금 30cm)까지 내려갑니다.
+4. 다 맞으면 연결 프로그램에 촬영을 요청 → 안쪽 13×19cm 사진이 사건으로 들어오고 → 비행 고도(50cm)로 올라가 호버링(`INSPECT_DONE`).
+5. 사건이 들어오면 서버가 LLM(OpenAI)에 보내고, 결과를 앱에 `incident_update` + `DETECT_DONE`으로 알립니다.
+
+**AI 판별 켜기 (API 키)**
+- 저장소 맨 위(또는 `server` 폴더)의 `.env` 파일에 한 줄: `OPENAI_API_KEY=sk-...`. **이 파일은 git에 올라가지 않습니다**(`.gitignore`). `server/.env`가 있으면 그것을 먼저 씁니다.
+- 서버를 다시 켭니다. 처음이면 `openai` 패키지가 필요합니다: `server\.venv\Scripts\python.exe -m pip install -r requirements.txt`.
+- 키가 없으면 판별만 실패하고(`DETECT_FAILED`, 앱에 '판별 실패: API 키 없음') 비행·사진 보고는 그대로 됩니다.
+- 비용은 `server\logs\llm_spend.csv`에 쌓이고, 합계가 `[incident] llm_stop_at_usd`(3달러)에 닿으면 더 부르지 않습니다. 조원 시험 기준 한 장에 약 0.0003달러.
+- API 없이 흐름만 보려면 `[incident] detect_backend = "fake"`(정해진 가짜 결과).
+
+**드론 없이 시험:** `start_demo_no_drone.bat` → 합성 카메라가 `[[demo_photos]]`(예전 S4·S2 자리)에 사진을 그립니다. 앱에서 그 근처로 출동하면 위 흐름이 돕니다.
+**조정할 값:** `[inspect]` (감지 조건, 정렬 속도·허용 오차, 촬영 높이 `fill_frac`·`min_alt_cm`, 포기 시간). 정렬 속도는 실물에서 `[real] rc_per_cm_s`를 먼저 맞춰야 합니다(차 따라가기와 같은 값).
+
 ## 4. 테스트
 ```
 cd C:\dev\drone-control-app\server

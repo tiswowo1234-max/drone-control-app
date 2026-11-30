@@ -36,6 +36,52 @@ class UgvConfig:
 
 
 @dataclass(frozen=True)
+class InspectConfig:
+    """[inspect] 검은 테두리 사진 확인 (docs/api.md 14장). 설정 파일에 섹션이 없으면 꺼진 상태."""
+    enabled: bool = False
+    photo_short_cm: float = 13.0      # 안쪽 사진 짧은 변
+    photo_long_cm: float = 19.0       # 안쪽 사진 긴 변
+    border_cm: float = 2.0            # 검은 테두리 두께 (네 변 같음)
+    size_tol: float = 0.25            # 카메라로 계산한 바깥 크기 허용 비율
+    max_border_gray: float = 100.0    # 테두리 띠 밝기 중앙값 상한
+    min_contrast: float = 35.0        # 바깥 띠 밝기 - 테두리 띠 밝기 최소값
+    edge_margin_px: float = 3.0       # 네 모서리가 화면 가장자리에서 이만큼 안쪽이어야 full_view
+    crop_include_border: bool = False  # 보고 사진에 테두리 포함 여부
+    capture_wait_s: float = 2.0       # 촬영 요청 뒤 좋은 장을 기다리는 최대 시간
+    photo_jpeg_quality: int = 90      # 보고 사진 JPEG 품질 (LLM 판별용이라 영상([video] jpeg_quality)보다 높게)
+
+    @property
+    def outer_short_m(self) -> float:
+        return (self.photo_short_cm + 2 * self.border_cm) / 100
+
+    @property
+    def outer_long_m(self) -> float:
+        return (self.photo_long_cm + 2 * self.border_cm) / 100
+
+    @property
+    def inner_short_m(self) -> float:
+        return self.photo_short_cm / 100
+
+    @property
+    def inner_long_m(self) -> float:
+        return self.photo_long_cm / 100
+
+
+@dataclass(frozen=True)
+class DemoPhoto:
+    """[[demo_photos]] 합성 카메라 지도에 그릴 검은 테두리 사진 (드론 없이 시험)."""
+    center_m: tuple[float, float]
+    long_axis_deg: float = 0.0        # 사진 위쪽(긴 변) 방향: 지도 위쪽 0°, 시계 +
+    image: str = ""                   # 안쪽에 넣을 그림 (비우면 시험 그림을 그린다). 상대 경로는 프로젝트 폴더 기준
+
+    def image_path(self) -> Path | None:
+        if not self.image:
+            return None
+        p = Path(self.image)
+        return p if p.is_absolute() else PROJECT_DIR / p
+
+
+@dataclass(frozen=True)
 class Settings:
     map_w_m: float
     map_h_m: float
@@ -100,6 +146,13 @@ class Settings:
     slots: tuple[Slot, ...] = field(default_factory=tuple)
     source: Path | None = None
     ugv: UgvConfig = field(default_factory=UgvConfig)
+    inspect: InspectConfig = field(default_factory=InspectConfig)
+    demo_photos: tuple[DemoPhoto, ...] = field(default_factory=tuple)
+
+    @property
+    def border_inspect(self) -> bool:
+        """(v0.9) 검은 테두리 사진 확인을 쓰는지: [incident] method = "border" 이고 [inspect] enabled."""
+        return self.method == "border" and self.inspect.enabled
 
     def tt_camera_path(self) -> Path | None:
         if not self.tt_camera_file:
@@ -146,7 +199,7 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         geo_corners={k: (geo[f"{k}_lat"], geo[f"{k}_lon"]) for k in ("sw", "se", "nw", "ne")},
         send_fps=float(video["send_fps"]), send_width_px=int(video["send_width_px"]),
         jpeg_quality=int(video["jpeg_quality"]), max_frame_kb=int(video["max_frame_kb"]),
-        method=str(inc["method"]), min_slot_px=float(inc["min_slot_px"]), slot_margin_px=float(inc["slot_margin_px"]),
+        method=str(inc.get("method", "border")), min_slot_px=float(inc["min_slot_px"]), slot_margin_px=float(inc["slot_margin_px"]),
         still_s=float(inc["still_s"]), still_cm=float(inc["still_cm"]), crop_width_px=int(inc["crop_width_px"]),
         report_cooldown_s=float(inc["report_cooldown_s"]), same_place_m=float(inc["same_place_m"]),
         max_photo_kb=int(inc["max_photo_kb"]), detect=bool(inc.get("detect", False)),
@@ -181,7 +234,35 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         tt_hfov_deg=float(br["tt_hfov_deg"]), tt_camera_file=str(br.get("tt_camera_file", "")),
         photo_search_period_s=float(br["photo_search_period_s"]),
         slots=tuple(slots), source=path, ugv=_ugv(raw.get("ugv")),
+        inspect=_inspect(raw.get("inspect")), demo_photos=_demo_photos(raw.get("demo_photos", [])),
     )
+
+
+def _inspect(d: dict | None) -> InspectConfig:
+    if not d:
+        return InspectConfig()
+    base = InspectConfig()
+    cfg = InspectConfig(
+        enabled=bool(d.get("enabled", True)),
+        photo_short_cm=float(d.get("photo_short_cm", base.photo_short_cm)),
+        photo_long_cm=float(d.get("photo_long_cm", base.photo_long_cm)),
+        border_cm=float(d.get("border_cm", base.border_cm)),
+        size_tol=float(d.get("size_tol", base.size_tol)),
+        max_border_gray=float(d.get("max_border_gray", base.max_border_gray)),
+        min_contrast=float(d.get("min_contrast", base.min_contrast)),
+        edge_margin_px=float(d.get("edge_margin_px", base.edge_margin_px)),
+        crop_include_border=bool(d.get("crop_include_border", base.crop_include_border)),
+        capture_wait_s=float(d.get("capture_wait_s", base.capture_wait_s)),
+        photo_jpeg_quality=int(d.get("photo_jpeg_quality", base.photo_jpeg_quality)))
+    if not 0 < cfg.photo_short_cm <= cfg.photo_long_cm or cfg.border_cm <= 0:
+        raise ValueError("[inspect] photo_short_cm ≤ photo_long_cm, border_cm > 0 이어야 합니다")
+    return cfg
+
+
+def _demo_photos(items) -> tuple[DemoPhoto, ...]:
+    return tuple(DemoPhoto((float(d["center_cm"][0]) / 100, float(d["center_cm"][1]) / 100),
+                           float(d.get("long_axis_deg", 0.0)), str(d.get("image", "")))
+                 for d in items)
 
 
 def _ugv(u: dict | None) -> UgvConfig:

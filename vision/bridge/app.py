@@ -6,6 +6,8 @@
 - HTTP 송신           : 위치·사건 POST (server_link.py)
 - 처리(이 파일 main) : 최신 장만 골라 위치 계산 → 위치 POST(초당 최대 pose_send_hz) → 슬롯 촬영 판단(photo_search_period_s마다)
                         → UGV 태그 인식([ugv]): 로그·앱 영상 표시, 지도 위치는 POST /vision/ugv (차 위치)
+                        → (v0.9) 검은 테두리 사진([incident] method = "border"): POST /vision/photo_rel,
+                          서버 촬영 요청(photo_capture)이 오면 안쪽 사진을 펴서 POST /vision/incident (docs/api.md 14장)
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import argparse
 import base64
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -27,6 +30,9 @@ from . import config as cfgmod
 from . import teammate
 from .localizers import make_localizer
 from .server_link import HttpSender, VideoLink, server_backend, short
+from .border import BorderDetector, rectify
+from .border import draw_overlay as draw_border_overlay
+from .border import overlay_text as border_overlay_text
 from .slots import make_capture
 from .sources import FileSource, LocalTour, MjpegSource, ServerTruth, SyntheticSource, UdpH264Source
 from .ugv import UgvDetector, UgvPath, draw_overlay, overlay_text
@@ -34,6 +40,9 @@ from .ugv import UgvDetector, UgvPath, draw_overlay, overlay_text
 log = logging.getLogger("bridge")
 MODE_LABEL = {"esp32": "ESP32 카메라", "tt_down": "TT 하단 카메라"}
 UGV_LOST_S = 0.5   # 이 시간 동안 안 보여야 "놓침"으로 로그 (따라가기 단계에서 [ugv] 설정으로 옮길 예정)
+PHOTO_LOST_S = 0.5        # 검은 테두리 사진: 이 시간 동안 안 보여야 "놓침"으로 로그
+PHOTO_LOG_EVERY_S = 1.0   # 검은 테두리 사진이 보이는 동안 [사진] 줄 출력 간격
+NO_REF_HEIGHT_TOL = 0.5   # 높이 기준(거리 센서·위치 계산 높이)이 없을 때 비행 고도([limits] default_alt_cm) 대비 허용 비율 (느슨한 검사)
 
 
 def encode_jpeg(img: np.ndarray, quality: int, max_kb: float | None = None, min_quality: int = 30) -> bytes:
@@ -119,8 +128,17 @@ class Bridge:
         self.capture = make_capture(s)
         self.geo = None
         self.sender = HttpSender(s.server_url, self.dry)
+        # (v0.9) 검은 테두리 사진 확인 (docs/api.md 14장)
+        self.border = BorderDetector(s.inspect) if s.border_inspect else None
+        self.border_last = None
+        self.border_was_seen = False
+        self.border_seen_at = -1e9
+        self.last_photo_rel_post = -1e9
+        self.last_border_log = -1e9
+        self._capture_req: tuple[str, float] | None = None   # (촬영 요청 id, 마감 시각 monotonic)
         self.video = VideoLink(s.server_url, self.request_mode, self.status_dict, self.dry,
-                               on_drone_state=self.on_drone_state)
+                               on_drone_state=self.on_drone_state,
+                               on_capture=self.request_capture if self.border is not None else None)
         self._drone_state: tuple[dict, float] | None = None  # (서버가 보낸 자세·높이, 받은 시각)
         self.last_status = None
         self.last_pose_post = -1e9
@@ -145,6 +163,8 @@ class Bridge:
         self.last_ugv_rel_post = -1e9
         self.last_ugv_log = -1e9
         self.counts["ugv"] = 0
+        self.counts["photo_seen"] = 0
+        self.counts["photos"] = 0
 
     # ------------------------------------------------------------ 설정 판단
 
@@ -175,7 +195,9 @@ class Bridge:
             yaw = a.truth[3] if len(a.truth) > 3 else 0.0
             return LocalTour([(x, y)], z, 0.0, 0.0, yaw)
         if a.tour:
-            pts = [self.s.home_m] + [sl.center_m for sl in self.s.slots]
+            spots = ([d.center_m for d in self.s.demo_photos] if self.s.method == "border"
+                     else [sl.center_m for sl in self.s.slots])
+            pts = [self.s.home_m] + spots
             return LocalTour(pts, self.s.default_alt_m, a.tour_speed, a.tour_hover)
         return ServerTruth(self.s.server_url)
 
@@ -188,7 +210,9 @@ class Bridge:
         if self.synthetic:
             from .synthetic import MapScene, SyntheticCamera
             if self.scene is None:
-                self.scene = MapScene(s.map_w_m, a.synthetic_map, s.extra_tags)
+                # (v0.9) border 방식이면 [[demo_photos]] 검은 테두리 사진을 지도에 그린다
+                self.scene = MapScene(s.map_w_m, a.synthetic_map, s.extra_tags, s.demo_photos,
+                                      s.inspect if s.method == "border" else None)
             w, h = s.frame_size(mode)
             if mode == "esp32":
                 from localization.camera_simulator import CameraConfig
@@ -237,6 +261,7 @@ class Bridge:
         self.localizer.reset()
         self.capture.reset()
         self.last_result = None
+        self.border_last = None
         self.source = self._make_source(mode)
         self.source.start()
         log.info("%s 모드 %s: %s", "시작" if first else "전환 →", mode, MODE_LABEL[mode])
@@ -270,9 +295,16 @@ class Bridge:
                 if u is not None and f.mono - u.t > 0.5:   # 오래된 인식 결과는 그리지 않음
                     u = None
                 img = draw_overlay(f.image, u) if u is not None else f.image
+                b = self.border_last
+                if b is not None and f.mono - b.t > 0.5:
+                    b = None
+                if b is not None and b.seen:
+                    img = draw_border_overlay(img, b)   # 검은 테두리 사진 (초록 = 전체 보임, 노랑 = 일부)
                 img = video_frame(img, self.s.send_width_px, self.s.mount_yaw(self.mode), self.s.video_forward_up)
                 if self.ugv is not None:
                     img = overlay_text(img, u)   # 0.5초 안에 본 UGV면 숫자, 아니면 빨간 "UGV --"
+                if self.border is not None:
+                    img = border_overlay_text(img, b, row=1 if self.ugv is not None else 0)
                 jpg = encode_jpeg(img, self.s.jpeg_quality, self.s.max_frame_kb)
                 size = (img.shape[1], img.shape[0], "흑백" if img.ndim == 2 else "컬러")
                 if self.dry:
@@ -452,6 +484,107 @@ class Bridge:
                 truth = f"  | 참값 ({tx:.3f}, {ty:.3f}) → 오차 {err:.1f}cm, yaw {dyaw:+.1f}°"
             log.info("[UGV] %s%s", u.line(), truth)
 
+    # ------------------------------------------------------------ (v0.9) 검은 테두리 사진 확인
+
+    def request_capture(self, cap_id) -> None:
+        """서버 촬영 요청 photo_capture (ws 스레드에서 호출) → 처리 스레드가 capture_wait_s 안에 좋은 장을 골라 보낸다."""
+        cap_id = str(cap_id) if cap_id is not None else ""
+        with self.lock:
+            self._capture_req = (cap_id, time.monotonic() + self.s.inspect.capture_wait_s)
+        log.info("[사진] 촬영 요청 %s — %.1f초 안에 테두리가 다 보이는 장을 찾아 보냅니다", cap_id or "(id 없음)",
+                 self.s.inspect.capture_wait_s)
+
+    def capture_tick(self, now: float) -> None:
+        """촬영 요청 마감 확인: 마감까지 좋은 장이 없으면 보내지 않는다 (서버가 capture_timeout_s로 실패 처리)."""
+        with self.lock:
+            req = self._capture_req
+            if req is None or now <= req[1]:
+                return
+            self._capture_req = None
+        b = self.border_last
+        why = "사진이 안 보임" if b is None or not b.seen else "테두리가 화면 가장자리에 걸림"
+        log.warning("[사진] 촬영 요청 %s: %.1f초 안에 테두리가 다 보이는 장이 없어 보내지 않습니다 (%s)",
+                    req[0], self.s.inspect.capture_wait_s, why)
+
+    def border_ref_height(self, res) -> tuple[float | None, float | None]:
+        """크기 검사용 카메라~바닥 높이 기준과 허용 비율.
+        TT 거리 센서(서버 drone_state) → 위치 계산 높이 → (둘 다 없으면) 비행 고도를 느슨하게(NO_REF_HEIGHT_TOL)."""
+        ds = self.drone_state()
+        if ds and "tof_cm" in ds and 15.0 <= float(ds["tof_cm"]) <= 400.0:
+            tilt = math.radians(max(abs(ds.get("pitch_deg", 0.0)), abs(ds.get("roll_deg", 0.0))))
+            return (float(ds["tof_cm"]) * math.cos(tilt) + self.s.tt_tof_offset_cm) / 100.0, None
+        if res is not None and res.ok and res.z_m is not None and res.z_m > 0:
+            return float(res.z_m), None
+        return self.s.default_alt_m, NO_REF_HEIGHT_TOL
+
+    def border_incident_payload(self, b, res, image, ts: float, cap_id: str) -> dict:
+        """POST /vision/incident 본문 (명세 9.1 + 14.3: method border, capture_id, slot·place null)."""
+        crop = rectify(image, b, self.s.inspect, self.s.crop_width_px)
+        jpg = encode_jpeg(crop, self.s.inspect.photo_jpeg_quality, self.s.max_photo_kb)
+        p = {"ts": round(ts, 3), "mode": self.mode, "method": "border", "capture_id": cap_id,
+             "slot": None, "place": None}
+        if b.x_m is not None and b.y_m is not None:
+            p["x_m"], p["y_m"] = round(b.x_m, 4), round(b.y_m, 4)
+            try:
+                lat, lon = self._geo().map_to_latlon(b.x_m, b.y_m)
+                p["lat"], p["lon"] = round(lat, 7), round(lon, 7)
+            except Exception as e:   # 위경도는 없어도 서버가 x_m, y_m으로 채운다
+                log.debug("위경도 계산 실패: %s", e)
+        if res is not None and res.ok:
+            drone = {"x_m": round(res.x_m, 4), "y_m": round(res.y_m, 4)}
+            if res.z_m is not None:
+                drone["z_m"] = round(res.z_m, 4)
+            p["drone"] = drone
+        p["photo_jpeg_b64"] = base64.b64encode(jpg).decode("ascii")
+        p["detection"] = None
+        return p
+
+    def process_border(self, f, res) -> None:
+        """검은 테두리 사진 찾기 → POST /vision/photo_rel, 로그, 촬영 요청이 있으면 사진 보고."""
+        h, w = f.image.shape[:2]
+        K, dist = self.localizer.camera_matrix(w, h)
+        ref, ref_tol = self.border_ref_height(res)
+        b = self.border.measure(f.image, f.mono, K, dist, self.s.mount_yaw(self.mode),
+                                drone=res if res.ok else None, ref_height_m=ref, ref_tol=ref_tol)
+        self.border_last = b
+        if b.seen:
+            self.counts["photo_seen"] += 1
+            self.border_seen_at = f.mono
+            # 드론 기준 위치는 드론 지도 위치를 몰라도 보낸다 (명세 14.2). 위치와 같은 빈도 상한
+            if f.mono - self.last_photo_rel_post >= 1.0 / self.s.pose_send_hz:
+                self.last_photo_rel_post = f.mono
+                self.sender.send_photo_rel(b.payload(f.ts, self.mode))
+        if b.seen and not self.border_was_seen:
+            self.border_was_seen = True
+            self.last_border_log = f.mono
+            log.info("[사진] 찾음 — %s", b.line())
+        elif not b.seen and self.border_was_seen and f.mono - self.border_seen_at >= PHOTO_LOST_S:
+            self.border_was_seen = False   # 한두 장 놓친 건 무시
+            log.info("[사진] 놓침 (%.1f초째 안 보임)%s", f.mono - self.border_seen_at, f" — {b.status}" if b.status else "")
+        elif b.seen and f.mono - self.last_border_log >= PHOTO_LOG_EVERY_S:
+            self.last_border_log = f.mono
+            log.info("[사진] %s", b.line())
+        # 촬영 요청이 있으면 테두리가 다 보이는 첫 장을 펴서 보낸다
+        with self.lock:
+            req = self._capture_req
+            if req is not None and b.seen and b.full_view and time.monotonic() <= req[1]:
+                self._capture_req = None
+            else:
+                req = None
+        if req is None:
+            return
+        payload = self.border_incident_payload(b, res, f.image, f.ts, req[0])
+        self.counts["photos"] += 1
+        self.counts["incidents"] += 1
+        where = f"지도 ({b.x_m:.3f}, {b.y_m:.3f}) m" if b.x_m is not None else "지도 위치 모름"
+        log.info("[사진] 촬영 %s 보냄: 높이 %.0fcm, 위쪽 = %s, %s", req[0], b.height_m * 100,
+                 "지도 위쪽" if b.axis_map_deg is not None else "드론 앞쪽", where)
+        if self.save_dir:
+            name = f"{time.strftime('%H%M%S')}_{self.mode}_{req[0] or 'photo'}.jpg"
+            (self.save_dir / name).write_bytes(base64.b64decode(payload["photo_jpeg_b64"]))
+            log.info("  저장: %s", self.save_dir / name)
+        self.sender.send_incident(payload)
+
     def process_frame(self, f) -> None:
         self.record(f)
         res = self.localizer.process(f.image, f.mono, self.drone_state())
@@ -460,6 +593,8 @@ class Bridge:
         self.counts["frames"] += 1
         if self.ugv is not None:
             self.process_ugv(f, res)
+        if self.border is not None:
+            self.process_border(f, res)
         now = time.monotonic()
         self.capture.on_pose(f.mono, res.x_m if res.ok else None, res.y_m if res.ok else None)
         if res.ok and now - self.last_pose_post >= 1.0 / self.s.pose_send_hz:
@@ -512,6 +647,10 @@ class Bridge:
         if self.ugv is not None:
             u = self.ugv_last
             ugv = f" | UGV {'보임' if u is not None and u.seen else '안 보임'} (인식 {self.counts['ugv']}장)"
+        if self.border is not None:
+            b = self.border_last
+            ugv += (f" | 사진 {'보임' if b is not None and b.seen else '안 보임'} (인식 {self.counts['photo_seen']}장, "
+                    f"촬영 {self.counts['photos']})")
         log.info("[%s] 카메라 %s %s | %s | 위치 보냄 %d (ok %d) 서버응답 %s | 영상 %d장 | 사건 %d | %s%s",
                  self.mode, "OK" if ok else "없음", msg, pose, st["pose_sent"], st["pose_ok"], reply,
                  self.video.sent_frames, self.counts["incidents"], self.drone_state_text(), ugv)
@@ -539,6 +678,7 @@ class Bridge:
                     self.process_frame(f)
                 self.push_status()
                 now = time.monotonic()
+                self.capture_tick(now)
                 if not self.dry and now - last_status_print >= self.args.status_every:
                     last_status_print = now
                     self._print_status()
@@ -555,8 +695,9 @@ class Bridge:
             self.source.stop(1.0)
         self.video.stop()
         self.sender.stop()
-        log.info("종료: 처리 %d장, 위치 %d번, 사건 %d건, 영상 %d장, UGV 인식 %d장", self.counts["frames"],
-                 self.counts["poses"], self.counts["incidents"], self.video.sent_frames, self.counts["ugv"])
+        log.info("종료: 처리 %d장, 위치 %d번, 사건 %d건, 영상 %d장, UGV 인식 %d장, 검은 테두리 사진 인식 %d장",
+                 self.counts["frames"], self.counts["poses"], self.counts["incidents"], self.video.sent_frames,
+                 self.counts["ugv"], self.counts["photo_seen"])
 
 
 def parse_args(argv=None):
@@ -571,7 +712,8 @@ def parse_args(argv=None):
                    help="합성 카메라 지도 그림: photos = 태그+슬롯 사진(기본), tags = 태그만")
     p.add_argument("--truth", type=float, nargs="+", metavar="V",
                    help="서버 없이 합성 카메라 참값 고정: X Y [Z YAW] (m, 도)")
-    p.add_argument("--tour", action="store_true", help="서버 없이 합성 카메라: 이륙 지점 → 슬롯 S1~S4 위 호버링 순회")
+    p.add_argument("--tour", action="store_true",
+                   help="서버 없이 합성 카메라: 이륙 지점 → (border 방식) [[demo_photos]] / (slot 방식) 슬롯 S1~S4 위 호버링 순회")
     p.add_argument("--tour-speed", type=float, default=0.3, help="--tour 이동 속도 m/s")
     p.add_argument("--tour-hover", type=float, default=4.0, help="--tour 슬롯 위에서 머무는 초")
     p.add_argument("--ugv", type=float, nargs="+", metavar="V",

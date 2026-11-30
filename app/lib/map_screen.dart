@@ -208,6 +208,16 @@ class _MapScreenState extends State<MapScreen> {
         detail: '서버는 연결됨. 드론 전원·Wi-Fi 또는 시뮬레이터 실행을 확인하세요.',
       );
     }
+    if (st != null && st.mode == 'inspecting') {
+      // v0.9 14장: 출동 중 검은 테두리 사진을 발견해 멈추고 정렬·하강·촬영하는 중
+      return _bannerBox(
+        key: const Key('inspecting-banner'),
+        color: Colors.purple.shade700,
+        icon: Icons.center_focus_strong,
+        title: '사진 확인 중 — 검은 테두리 사진 위에서 정렬·촬영',
+        detail: '끝나면 비행 고도로 올라가 호버링합니다. 멈추려면 정지 버튼.',
+      );
+    }
     return const SizedBox.shrink();
   }
 
@@ -269,7 +279,8 @@ class _MapScreenState extends State<MapScreen> {
       ('서버', serverText, _c.online ? Colors.green.shade800 : Colors.red),
       ('드론', st == null ? '-' : (st.connected ? '연결됨' : '끊김'),
           st?.connected == true ? Colors.green.shade800 : Colors.red),
-      ('모드', st == null ? '-' : modeKo(st.mode), null),
+      ('모드', st == null ? '-' : modeKo(st.mode),
+          st?.mode == 'inspecting' ? Colors.purple.shade700 : null),
       (
         '위치',
         pos == null
@@ -377,7 +388,11 @@ class _MapScreenState extends State<MapScreen> {
           Text(
               _markerSlot != null
                   ? '사진 슬롯 ${_markerSlot!.name} — 마커를 끌어 조정할 수 있습니다'
-                  : '마커를 끌거나 지도를 눌러 목표 지점을 정하세요 (보라색 S1~S4 = 사진 슬롯)',
+                  : config.photoSlots.isNotEmpty
+                      ? '마커를 끌거나 지도를 눌러 목표 지점을 정하세요 (보라색 S1~S4 = 사진 슬롯)'
+                      // v0.9 검은 테두리 사진 방식: 가는 길에 사진을 보면 서버가 알아서 멈춘다
+                      : '마커를 끌거나 지도를 눌러 사진 쪽으로 목표를 정하세요. '
+                          '가는 길에 검은 테두리 사진이 보이면 멈춰서 사진을 찍습니다',
               key: const Key('dispatch-hint'),
               style: const TextStyle(color: Colors.black54)),
           Text(

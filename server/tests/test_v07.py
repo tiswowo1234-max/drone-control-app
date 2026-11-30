@@ -327,7 +327,8 @@ def test_incident_flow_to_app_and_photo(settings):
         assert m == {"id": "inc-1", "ts": 1763000000.4, "slot": 4, "place": "S4",
                      "pos": {"x_cm": 46.8, "y_cm": 89.1}, "geo": {"lat": 36.0035640, "lon": 127.001872},
                      "drone_pos": {"x_cm": 44.1, "y_cm": 83.1, "z_cm": 79}, "photo_url": "/incidents/inc-1/photo.jpg",
-                     "mode": "tt_down", "method": "slot", "detection": None}
+                     "mode": "tt_down", "method": "slot", "detection": None,
+                     "detection_status": "off", "detection_error": None, "capture_id": None}
         ev = recv_until(ws, "event")
         assert ev["code"] == "INCIDENT_NEW" and "S4" in ev["message"]
         p = client.get("/incidents/inc-1/photo.jpg")
@@ -657,7 +658,7 @@ def test_sim_truth_from_simulator_state():
 def test_health_has_v07_fields(settings):
     with TestClient(create_app(settings, MockBackend(settings))) as client:
         h = client.get("/").json()
-        assert h["api_version"] == "0.8"
+        assert h["api_version"] == "0.9"
         assert h["vision_link"]["mode"] == "tt_down" and h["vision_link"]["bridge_connected"] is False
         assert h["vision_link"]["video"] == {"last_frame_age_s": None, "viewers": 0, "frames_received": 0,
                                              "frames_dropped": 0, "stale_s": 2.0}

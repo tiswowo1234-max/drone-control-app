@@ -1,4 +1,4 @@
-"""FastAPI 서버 (docs/api.md v0.8).
+"""FastAPI 서버 (docs/api.md v0.9).
 
   ws   /ws                 앱 ⇄ 서버 (config, incidents, state, ack, event, incident / cmd, ping)
   GET  /                   상태 확인 (브라우저)
@@ -10,6 +10,7 @@
   GET  /sim/truth          mock/sim 참값 위치 (12장, 합성 카메라용. 가짜 차가 있으면 ugv도)
   POST /vision/ugv         vision/ → 드론이 인식한 UGV(차) 지도 위치 (13장)
   POST /vision/ugv_rel     vision/ → 드론 기준 UGV 상대 위치 (13.5, 따라가기용)
+  POST /vision/photo_rel   vision/ → 드론 기준 검은 테두리 사진 위치 (14.2, 사진 확인용)
 """
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ from fastapi.responses import JSONResponse, Response
 from . import API_VERSION
 from .backends.base import DroneBackend
 from .car import CAR_COMMANDS, CarController, CarLink
-from .controller import Controller, make_ack, make_event
+from .controller import Controller, PhotoRel, make_ack, make_event
+from .detector import DetectError, detection_summary, make_detector
 from .incidents import IncidentError, IncidentStore
 from .settings import VISION_MODES, Settings
 from .vision_link import VisionLink
@@ -59,7 +61,8 @@ def make_config_message(s: Settings, backend_name: str, car: CarController | Non
         "geo": s.geo,
         "backend": backend_name,
         "vision_modes": list(VISION_MODES),
-        "photo_slots": [p.to_json() for p in s.photo_slots],
+        # (v0.9) 슬롯 촬영을 쓰지 않으면(기본 border) 앱에 슬롯을 보내지 않는다 → 지도에 S1~S4가 안 보인다
+        "photo_slots": [p.to_json() for p in s.photo_slots] if s.incident.method == "slot" else [],
         "car": car.config_json() if car is not None else None,   # (v0.8) 차 제어. 없으면 null
     }
 
@@ -131,6 +134,7 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
     ctrl = Controller(settings, backend, emit=hub.broadcast, vision_link=link)
     car = CarController(settings, car_link, emit=hub.broadcast) if car_link is not None else None
     incidents = IncidentStore(settings)
+    detector = make_detector(settings.incident)   # (v0.9) AI 판별. detect = false면 None
     config_msg = make_config_message(settings, backend.name, car)
 
     def state_message() -> dict:
@@ -205,6 +209,7 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
     app.state.vision_link = link
     app.state.incidents = incidents
     app.state.car = car
+    app.state.detector = detector
 
     @app.get("/")
     async def health() -> dict:
@@ -278,21 +283,63 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             body = await request.json()
         except ValueError:
             return vision_error("BAD_REQUEST", "JSON 형식이 아닙니다")
+        if isinstance(body, dict) and isinstance(body.get("capture_id"), str) and \
+                (body.get("x_m") is None or body.get("y_m") is None):
+            # 사진 확인 촬영인데 그 장에서 위치를 못 잼(낮아서 바닥 태그 안 보임) → 정렬 중 마지막으로 잰 사진 위치,
+            # 그것도 없으면 드론 위치(촬영 때 사진 바로 위)로 채운다 (api.md 14.3)
+            xy = ctrl.recent_photo_map(settings.inspect.align_timeout_s)
+            if xy is None:
+                p = backend.telemetry().pos
+                xy = (p.x_cm, p.y_cm) if p is not None else None
+            if xy is not None:
+                body = {**body, "x_m": round(xy[0] / 100.0, 4), "y_m": round(xy[1] / 100.0, 4)}
         try:
             inc, duplicate = incidents.add(body)
         except IncidentError as e:
             return vision_error(e.code, e.message)
         if duplicate:
             return {"ok": True, "id": inc.id, "duplicate": True}
-        log.info("incident %s slot=%s mode=%s method=%s (%d bytes)", inc.id, inc.slot, inc.mode,
-                 inc.data["method"], len(inc.photo))
-        where = inc.data["place"] or (f"슬롯 S{inc.slot}" if inc.slot else "위치 미상")
+        log.info("incident %s slot=%s mode=%s method=%s capture=%s (%d bytes)", inc.id, inc.slot, inc.mode,
+                 inc.data["method"], inc.data["capture_id"], len(inc.photo))
+        ctrl.on_incident(inc.data["capture_id"])
+        if inc.data["place"]:
+            where = inc.data["place"]
+        elif inc.slot:
+            where = f"슬롯 S{inc.slot}"
+        elif inc.pos_cm:
+            where = f"지도 ({inc.pos_cm[0]:.0f}, {inc.pos_cm[1]:.0f}) cm"
+        else:
+            where = "위치 미상"
+        if detector is not None and inc.data["detection"] is None:
+            incidents.set_detection(inc.id, "pending")
 
         async def announce() -> None:
-            await hub.broadcast({"type": "incident", "incident": inc.data})
+            await hub.broadcast({"type": "incident", "incident": dict(inc.data)})
             await hub.broadcast(make_event("warn", "INCIDENT_NEW", f"새 사건 사진: {where}"))
         spawn(announce())
+        if detector is not None and inc.data["detection_status"] == "pending":
+            spawn(run_detection(inc.id, inc.photo, dict(inc.data)))
         return {"ok": True, "id": inc.id}
+
+    async def run_detection(inc_id: str, photo: bytes, data: dict) -> None:
+        """LLM 판별 → incident_update + DETECT_DONE/DETECT_FAILED (api.md 14.5)."""
+        try:
+            det = await detector.detect(photo, data)
+            upd = incidents.set_detection(inc_id, "done", det)
+            level, text = detection_summary(det)
+            code = "DETECT_DONE"
+            log.info("detection %s: abnormal=%s category=%s urgency=%s", inc_id, det.get("is_abnormal"),
+                     det.get("category"), det.get("urgency"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — 판별 실패는 비행과 무관: 알리고 끝
+            why = str(e) if isinstance(e, DetectError) else f"{type(e).__name__}: {e}"
+            log.warning("detection %s failed: %s", inc_id, why)
+            upd = incidents.set_detection(inc_id, "failed", None, why)
+            level, text, code = "warn", f"사건 판별 실패: {why}", "DETECT_FAILED"
+        if upd is not None:
+            await hub.broadcast({"type": "incident_update", "incident": dict(upd)})
+        await hub.broadcast(make_event(level, code, text))
 
     cors = {"Access-Control-Allow-Origin": "*"}
 
@@ -365,6 +412,36 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             return vision_error("OUT_OF_BOUNDS", "드론에서 3m 넘게 떨어진 값입니다")
         ctrl.on_ugv_relative(vals["forward_m"] * 100.0, vals["right_m"] * 100.0, vals["rel_yaw_deg"])
         return {"ok": True}
+
+    @app.post("/vision/photo_rel")
+    async def vision_photo_rel(request: Request):
+        """vision/ → 드론 하단 카메라가 본 검은 테두리 사진의 드론 기준 위치 (docs/api.md 14.2). m 단위.
+        드론 지도 위치를 몰라도 보낸다. 출동 중이면 이 관측으로 사진 확인을 시작할 수 있다(trigger)."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return vision_error("BAD_REQUEST", "JSON 형식이 아닙니다")
+        if not isinstance(body, dict):
+            return vision_error("BAD_REQUEST", "JSON 객체가 아닙니다")
+        vals = {}
+        for k in ("forward_m", "right_m", "height_m", "rel_yaw_deg"):
+            v = body.get(k)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                return vision_error("BAD_REQUEST", f"{k}(숫자)가 필요합니다")
+            vals[k] = float(v)
+        if not -90.0 < vals["rel_yaw_deg"] <= 90.0:
+            return vision_error("BAD_REQUEST", "rel_yaw_deg는 -90 초과 90 이하여야 합니다 (사진 긴 변 축)")
+        if abs(vals["forward_m"]) > 3.0 or abs(vals["right_m"]) > 3.0 or not 0.0 < vals["height_m"] <= 3.0:
+            return vision_error("OUT_OF_BOUNDS", "드론에서 3m 넘게 떨어졌거나 높이가 이상한 값입니다")
+        full = body.get("full_view", True)
+        map_xy = None
+        x, y = body.get("x_m"), body.get("y_m")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (x, y)):
+            map_xy = (float(x) * 100.0, float(y) * 100.0)
+        rel = PhotoRel(vals["forward_m"] * 100.0, vals["right_m"] * 100.0, vals["height_m"] * 100.0,
+                       vals["rel_yaw_deg"], full is not False, map_xy)
+        trigger = await ctrl.on_photo_relative(rel)
+        return {"ok": True, "trigger": trigger}
 
     @app.websocket("/vision/video")
     async def vision_video(ws: WebSocket) -> None:

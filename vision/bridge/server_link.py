@@ -1,8 +1,9 @@
 """중계 서버와 주고받기.
 
-- HttpSender : POST /vision/pose(명세 7장), /vision/incident(9장). 별도 스레드 — 서버가 느리거나 꺼져도 처리가 멈추지 않는다.
+- HttpSender : POST /vision/pose(명세 7장), /vision/incident(9장), /vision/ugv·ugv_rel(13장), /vision/photo_rel(14장). 별도 스레드 — 서버가 느리거나 꺼져도 처리가 멈추지 않는다.
                위치는 '보낼 것 중 가장 최근 하나'만 남기고, 사건은 순서대로 보낸다.
-- VideoLink  : ws /vision/video (8장). 끊기면 다시 연결. 서버의 vision_mode를 받아 콜백, bridge_status를 보낸다.
+- VideoLink  : ws /vision/video (8장). 끊기면 다시 연결. 서버의 vision_mode·drone_state·photo_capture(14.3)를 받아 콜백,
+               bridge_status를 보낸다.
 - dry_run    : 아무것도 보내지 않고 보낼 내용을 출력한다.
 """
 from __future__ import annotations
@@ -48,12 +49,16 @@ class HttpSender:
         self._pose = None
         self._ugv = None   # (v0.8) 드론이 인식한 UGV 지도 위치 — 위치처럼 최신 값 하나만
         self._ugv_rel = None   # (v0.8) 드론 기준 UGV 상대 위치 (따라가기) — 최신 값 하나만
+        self._photo_rel = None   # (v0.9) 드론 기준 검은 테두리 사진 위치 (사진 확인) — 최신 값 하나만
+        self.last_photo_rel_reply = None
+        self._photo_rel_print = -1e9
         self._incidents: queue.Queue = queue.Queue(maxsize=20)
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self.warn = RateLimitedWarn()
         self.stats = {"pose_sent": 0, "pose_ok": 0, "pose_err": 0, "incident_sent": 0, "incident_ok": 0,
-                      "ugv_sent": 0, "ugv_ok": 0, "ugv_rel_sent": 0, "ugv_rel_ok": 0}
+                      "ugv_sent": 0, "ugv_ok": 0, "ugv_rel_sent": 0, "ugv_rel_ok": 0,
+                      "photo_rel_sent": 0, "photo_rel_ok": 0, "photo_rel_trigger": 0}
         self.last_pose_reply = None
         self.last_incident_reply = None
         self._session = None
@@ -87,6 +92,11 @@ class HttpSender:
             self._ugv_rel = payload
             self._cond.notify_all()
 
+    def send_photo_rel(self, payload: dict):
+        with self._cond:
+            self._photo_rel = payload
+            self._cond.notify_all()
+
     def send_incident(self, payload: dict):
         try:
             self._incidents.put_nowait(payload)
@@ -100,14 +110,17 @@ class HttpSender:
             with self._cond:
                 self._cond.wait_for(lambda: self._stop.is_set() or self._pose is not None
                                     or self._ugv is not None or self._ugv_rel is not None
-                                    or not self._incidents.empty(), 0.5)
+                                    or self._photo_rel is not None or not self._incidents.empty(), 0.5)
                 pose, self._pose = self._pose, None
                 ugv, self._ugv = self._ugv, None
                 ugv_rel, self._ugv_rel = self._ugv_rel, None
+                photo_rel, self._photo_rel = self._photo_rel, None
             if pose is not None:
                 self._post("/vision/pose", pose, "pose")
             if ugv_rel is not None:   # 따라가기는 지연이 짧을수록 좋아 먼저 보낸다
                 self._post("/vision/ugv_rel", ugv_rel, "ugv_rel")
+            if photo_rel is not None:   # 사진 정렬도 지연이 짧을수록 좋다
+                self._post("/vision/photo_rel", photo_rel, "photo_rel")
             if ugv is not None:
                 self._post("/vision/ugv", ugv, "ugv")
             while not self._incidents.empty():
@@ -124,6 +137,9 @@ class HttpSender:
                 self.print(f"[dry-run] POST {path} {short(payload)}")
             elif kind == "pose":
                 self.last_pose_reply = {"dry_run": True}
+            elif kind == "photo_rel" and time.monotonic() - self._photo_rel_print >= 1.0:
+                self._photo_rel_print = time.monotonic()
+                self.print(f"[dry-run] POST {path} {short(payload)}")
             return
         try:
             r = self._session.post(self.url + path, json=payload, timeout=self.timeout)
@@ -139,6 +155,11 @@ class HttpSender:
             return
         if kind == "pose":
             self.last_pose_reply = body
+        elif kind == "photo_rel":
+            self.last_photo_rel_reply = body
+            if isinstance(body, dict) and body.get("trigger"):
+                self.stats["photo_rel_trigger"] += 1
+                log.info("[사진] 서버가 사진 확인을 시작했습니다 (출동 멈춤 → 정렬)")
         elif kind != "ugv_rel":
             self.last_incident_reply = body
         if r.status_code == 404:
@@ -158,10 +179,11 @@ class VideoLink:
     """ws /vision/video. on_mode(mode) 콜백. send_jpeg(bytes), send_status(dict)."""
 
     def __init__(self, server_url: str, on_mode, status_fn, dry_run: bool = False, retry_s: float = 2.0,
-                 on_drone_state=None):
+                 on_drone_state=None, on_capture=None):
         self.url = ws_url(server_url, "/vision/video")
         self.on_mode, self.status_fn, self.dry, self.retry_s = on_mode, status_fn, dry_run, retry_s
         self.on_drone_state = on_drone_state  # 서버가 0.1초마다 보내는 드론 자세·높이 (8장 drone_state)
+        self.on_capture = on_capture          # (v0.9) 서버 촬영 요청 photo_capture의 id (14.3)
         self._ws = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -240,6 +262,11 @@ class VideoLink:
         elif isinstance(msg, dict) and msg.get("type") == "drone_state":
             if self.on_drone_state is not None:
                 self.on_drone_state(msg)
+        elif isinstance(msg, dict) and msg.get("type") == "photo_capture":
+            if self.on_capture is not None:
+                self.on_capture(msg.get("id"))
+            else:
+                log.warning("서버가 촬영 요청(photo_capture)을 보냈지만 사진 확인이 꺼져 있습니다 ([incident] method·[inspect] enabled)")
         else:
             log.debug("서버 메시지 무시: %s", msg)
 

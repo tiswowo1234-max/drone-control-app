@@ -197,6 +197,19 @@ class VisionLink:
         except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
             log.info("vision_mode send failed: %r", e)
 
+    async def request_capture(self, cap_id: str) -> bool:
+        """사진 확인 촬영 요청 (api.md 14.3) → 연결 프로그램. 보냈으면 True (연결 없음·실패면 False)."""
+        ws = self.bridge
+        if ws is None:
+            return False
+        try:
+            await asyncio.wait_for(ws.send_text(json.dumps({"type": "photo_capture", "id": cap_id})),
+                                   BRIDGE_SEND_TIMEOUT_S)
+            return True
+        except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
+            log.info("photo_capture send failed: %r", e)
+            return False
+
     # ---------------------------------------------------------------- 연결 프로그램
     async def serve_bridge(self, ws: Any) -> None:
         """ws /vision/video 한 연결 (accept 이후). 연결 프로그램은 하나만: 새 연결이 오면 이전 것을 닫는다."""

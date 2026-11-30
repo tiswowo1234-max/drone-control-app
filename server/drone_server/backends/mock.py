@@ -145,6 +145,16 @@ class MockBackend(DroneBackend):
         self._integrate_velocity()
         self._vel = (float(fwd_cm_s), float(right_cm_s), float(up_cm_s), float(yaw_deg_s))
 
+    async def rotate_by(self, deg: float) -> None:
+        self._require()
+        if not self.flying:
+            raise BackendError("비행 중이 아닙니다")
+        self._integrate_velocity()
+        self._vel = (0.0, 0.0, 0.0, 0.0)
+        await asyncio.sleep(abs(deg) / self.cfg.yaw_speed_deg_s / self.cfg.time_scale)
+        for p in (self.pose, self.truth):
+            p.yaw_deg = (p.yaw_deg + deg) % 360.0
+
     async def hover(self) -> None:
         self._require()  # 이동은 컨트롤러가 작업을 cancel해서 이미 멈춘 상태
         self._integrate_velocity()

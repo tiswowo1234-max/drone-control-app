@@ -528,6 +528,28 @@ class TelloBackend(DroneBackend):
         if self._vel != (0.0, 0.0, 0.0) and self._cmd is not None and self._flying:
             await self.set_velocity(0.0, 0.0, 0.0, 0.0)
 
+    async def rotate_by(self, deg: float) -> None:
+        """제자리 회전 cw/ccw (시계 +). TT는 1° 단위, 1~360°. 1° 미만이면 아무것도 안 한다."""
+        if not self._flying:
+            raise BackendError("비행 중이 아닙니다")
+        await self._stop_velocity()
+        n = int(round(abs(deg)))
+        if n < 1:
+            return
+        n = min(n, 360)
+        log.info("제자리 회전 %s %d°", "시계(cw)" if deg > 0 else "반시계(ccw)", n)
+
+        def rotate():
+            if deg > 0:
+                self._cmd.rotate_clockwise(n)
+            else:
+                self._cmd.rotate_counter_clockwise(n)
+            self._refresh()
+        await self._call(rotate)
+        if self.cfg.face_settle_s > 0:
+            await asyncio.sleep(self.cfg.face_settle_s)
+        await self._call(self._refresh)
+
     async def hover(self) -> None:
         await self._interrupt_if_busy()
         await self._stop_velocity()

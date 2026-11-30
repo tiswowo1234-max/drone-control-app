@@ -16,7 +16,9 @@ DEFAULT_SETTINGS_PATH = REPO_ROOT / "config" / "settings.toml"
 
 # 위치 추적 카메라 모드 (docs/api.md 11장): esp32 = XIAO ESP32 컬러, tt_down = TT 하단 카메라(흑백 320x240)
 VISION_MODES = ("esp32", "tt_down")
-INCIDENT_METHODS = ("slot", "photo_finder")
+# border = 검은 테두리 사진 확인(2026-11-30 기본, api.md 14장) / slot = S1~S4 슬롯 촬영(꺼 둠) / photo_finder = 조원 사진 찾기
+INCIDENT_METHODS = ("border", "slot", "photo_finder")
+DETECT_BACKENDS = ("openai", "fake")
 
 
 @dataclass(frozen=True)
@@ -66,12 +68,73 @@ class IncidentCfg:
     dedup_s: float = 30.0         # 같은 슬롯/장소가 이 시간 안에 다시 오면 중복
     keep: int = 20                # 메모리에 두는 최근 사건 수
     max_photo_kb: float = 500.0   # 사진 한 장 최대 크기 (디코딩 후)
+    method: str = "border"        # vision/의 보고 방식. slot이 아니면 config.photo_slots = [] (v0.9)
+    # LLM 판별 (2026-11-30 켬, api.md 14.5). 조원 LLM_detects(OpenAI) 기본값
+    detect: bool = False
+    detect_backend: str = "openai"
+    llm_model: str = "gpt-6-luna"
+    llm_reasoning_effort: str = "low"
+    llm_image_detail: str = "auto"
+    llm_language: str = "Korean"
+    llm_timeout_s: float = 60.0
+    llm_max_retries: int = 2
+    llm_max_output_tokens: int = 4000
+    llm_stop_at_usd: float = 3.0
+
+
+@dataclass(frozen=True)
+class InspectCfg:
+    """검은 테두리 사진 확인 (2026-11-30~, api.md 14장). 서버가 쓰는 값 (vision 값은 vision/bridge/config.py)."""
+    enabled: bool = False
+    photo_short_cm: float = 13.0
+    photo_long_cm: float = 19.0
+    border_cm: float = 2.0
+    trigger_min_obs: int = 3
+    trigger_window_s: float = 1.0
+    revisit_cm: float = 30.0
+    revisit_s: float = 180.0
+    period_s: float = 0.1
+    gain_per_s: float = 0.8
+    max_speed_cm_s: float = 10.0
+    center_tol_cm: float = 2.5
+    yaw_tol_deg: float = 6.0
+    rotate_settle_s: float = 0.5
+    vz_gain_per_s: float = 0.8
+    max_vz_cm_s: float = 10.0
+    alt_tol_cm: float = 4.0
+    fill_frac: float = 0.8
+    min_alt_cm: float = 30.0
+    settle_s: float = 1.0
+    lost_s: float = 0.5
+    coast_s: float = 2.0
+    coast_scale: float = 0.5
+    align_timeout_s: float = 40.0
+    capture_timeout_s: float = 5.0
+
+    @property
+    def outer_cm(self) -> tuple[float, float]:
+        """바깥 테두리 (짧은 변, 긴 변) cm."""
+        return self.photo_short_cm + 2 * self.border_cm, self.photo_long_cm + 2 * self.border_cm
 
 
 @dataclass(frozen=True)
 class BridgeCfg:
-    """vision/ 연결 프로그램 (docs/api.md 11장). 서버는 default_mode만 쓴다."""
+    """vision/ 연결 프로그램 (docs/api.md 11장). 서버는 default_mode와 (사진 확인 촬영 높이 계산용) 카메라 값만 쓴다."""
     default_mode: str = "tt_down"
+    tt_width_px: int = 320
+    tt_height_px: int = 240
+    tt_hfov_deg: float = 75.5
+    tt_mount_yaw_deg: float = -90.0
+    esp32_width_px: int = 320
+    esp32_height_px: int = 240
+    esp32_hfov_deg: float = 68.0
+    esp32_mount_yaw_deg: float = 0.0
+
+    def camera(self, mode: str) -> tuple[int, int, float, float]:
+        """(가로 px, 세로 px, 가로 시야각 °, 장착 yaw °) — 위치 추적 모드별."""
+        if mode == "esp32":
+            return self.esp32_width_px, self.esp32_height_px, self.esp32_hfov_deg, self.esp32_mount_yaw_deg
+        return self.tt_width_px, self.tt_height_px, self.tt_hfov_deg, self.tt_mount_yaw_deg
 
 
 @dataclass(frozen=True)
@@ -125,6 +188,7 @@ class MockCfg:
     battery_drain_flying_pct_per_min: float = 6.0
     battery_drain_idle_pct_per_min: float = 0.5
     time_scale: float = 1.0            # 테스트에서 빠르게 돌릴 때 > 1
+    yaw_speed_deg_s: float = 90.0      # rotate_by 회전 속도 (사진 확인 정렬)
     pos_source: str = "estimate"      # estimate = 가짜 드론 자체 위치 / vision = POST /vision/pose 값
 
 
@@ -274,6 +338,7 @@ class Settings:
     photo_slots: list[PhotoSlot] = field(default_factory=list)
     car: CarCfg = field(default_factory=CarCfg)
     follow: FollowCfg = field(default_factory=FollowCfg)
+    inspect: InspectCfg = field(default_factory=InspectCfg)
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -376,6 +441,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
         photo_slots=_photo_slots(raw.get("photo_slots", [])),
         car=_car(raw.get("car")),
         follow=_follow(raw),
+        inspect=_sub(InspectCfg, raw.get("inspect")),
         raw=raw,
     )
     validate(s)
@@ -431,5 +497,23 @@ def validate(s: Settings) -> None:
             and 0 < f.lost_s <= f.coast_s and 0 <= f.coast_scale <= 1 and f.edge_lookahead_s >= 0):
         errs.append("[follow] 값이 이상합니다 (period_s·gain_per_s > 0, edge_lookahead_s >= 0, 0 < max_speed_cm_s <= 100, "
                     "0 < lost_s <= coast_s, 0 <= coast_scale <= 1)")
+    inc = s.incident
+    if inc.method not in INCIDENT_METHODS:
+        errs.append(f"[incident] method는 {' | '.join(INCIDENT_METHODS)} 중 하나여야 합니다")
+    if inc.detect_backend not in DETECT_BACKENDS:
+        errs.append(f"[incident] detect_backend는 {' | '.join(DETECT_BACKENDS)} 중 하나여야 합니다")
+    if inc.llm_timeout_s <= 0 or inc.llm_max_retries < 0 or inc.llm_stop_at_usd < 0:
+        errs.append("[incident] llm_timeout_s > 0, llm_max_retries >= 0, llm_stop_at_usd >= 0 이어야 합니다")
+    i = s.inspect
+    if not (i.photo_short_cm > 0 and i.photo_long_cm >= i.photo_short_cm and i.border_cm > 0):
+        errs.append("[inspect] 사진 크기가 이상합니다 (photo_long_cm >= photo_short_cm > 0, border_cm > 0)")
+    if not (i.trigger_min_obs >= 1 and i.trigger_window_s > 0 and i.period_s > 0 and i.gain_per_s > 0
+            and 0 < i.max_speed_cm_s <= 100 and i.vz_gain_per_s > 0 and 0 < i.max_vz_cm_s <= 100
+            and i.center_tol_cm > 0 and i.yaw_tol_deg > 0 and i.alt_tol_cm > 0 and 0 < i.fill_frac <= 1
+            and i.settle_s >= 0 and 0 < i.lost_s <= i.coast_s and 0 <= i.coast_scale <= 1
+            and i.align_timeout_s > 0 and i.capture_timeout_s > 0):
+        errs.append("[inspect] 정렬 값이 이상합니다 (양수여야 하는 값, 0 < fill_frac <= 1, 0 < lost_s <= coast_s, 0 <= coast_scale <= 1)")
+    if i.min_alt_cm > L.max_alt_cm:
+        errs.append("[inspect] min_alt_cm이 [limits] max_alt_cm보다 큽니다")
     if errs:
         raise ValueError("settings.toml 오류: " + "; ".join(errs))

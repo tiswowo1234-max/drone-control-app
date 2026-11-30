@@ -134,6 +134,20 @@ class DroneClient extends ChangeNotifier {
   final _newIncidents = StreamController<Incident>.broadcast();
   Stream<Incident> get newIncidents => _newIncidents.stream;
 
+  /// (v0.9) AI(LLM) 판별이 끝난 사건 (`incident_update`로 상태가 `done`/`failed`가 됨).
+  /// 화면이 구독해 판별 결과 알림을 띄운다. 같은 결과가 다시 와도 한 번만 보낸다.
+  final _detectionResults = StreamController<Incident>.broadcast();
+  Stream<Incident> get detectionResults => _detectionResults.stream;
+
+  /// [key]([Incident.key])인 사건의 최신 값. 없으면 null.
+  /// 상세 화면이 열려 있는 동안 판별 결과가 오면 이것으로 새 값을 보여 준다.
+  Incident? incidentByKey(String key) {
+    for (final i in _incidents) {
+      if (i.key == key) return i;
+    }
+    return null;
+  }
+
   ServerLink? _link;
   StreamSubscription<dynamic>? _sub;
   Timer? _pingTimer;
@@ -209,6 +223,21 @@ class DroneClient extends ChangeNotifier {
       case IncidentsMsg(:final items):
         // 서버가 기억하는 목록이 기준. 서버를 다시 켜 목록이 비면 앱 목록도 비운다.
         _incidents = items.take(maxIncidents).toList();
+      case IncidentUpdateMsg(:final incident):
+        // 같은 사건(id@ts)을 제자리에서 바꾼다. 목록에 없으면(놓친 사건) 맨 앞에 넣되 새 사건 알림은 띄우지 않는다.
+        final old = incidentByKey(incident.key);
+        if (old == null) {
+          _incidents = [incident, ..._incidents].take(maxIncidents).toList();
+        } else {
+          _incidents = [
+            for (final i in _incidents) i.key == incident.key ? incident : i,
+          ];
+        }
+        final justFinished = incident.detectionFinished &&
+            (old == null ||
+                old.detectionStatus != incident.detectionStatus ||
+                old.detectionError != incident.detectionError);
+        if (justFinished) _detectionResults.add(incident);
       case null:
         return;
     }
@@ -327,6 +356,7 @@ class DroneClient extends ChangeNotifier {
     _teardown();
     _events.close();
     _newIncidents.close();
+    _detectionResults.close();
     super.dispose();
   }
 }
