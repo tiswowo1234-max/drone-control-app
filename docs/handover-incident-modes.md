@@ -4,7 +4,7 @@
 > 결정 근거는 `docs/decisions.md` 2026-11-30 줄들에 있다.
 
 ## 1. 무엇이 바뀌었나
-- **브랜치 `feat/photo-inspect`** (main에서 분기, 조원 `fix/mac-real-drone` 11-30 실물 수정 병합 포함). 아직 main에 병합하지 않았다.
+- **`main`에 병합됨** (PR #4, 2026-11-30): 사진 확인·경보 모드 작업(브랜치 `feat/photo-inspect`) + 조원 `fix/mac-real-drone` 11-30 실물 수정.
 - **앱 설정 → '사건 경보 모드'** 에서 셋 중 하나를 고른다(착지·호버링 중에만, 서버를 다시 켜면 `[incident] method` 값 = mode 1).
 
 | 모드 | 값 | 동작 | LLM |
@@ -17,7 +17,7 @@
 - 사진 위아래는 테두리로 알 수 없어 **LLM이 내용으로 판단**한다(놓는 방향 약속 없음).
 
 ## 2. 시험 전에 준비할 것
-1. **코드:** `git fetch` 후 `git switch feat/photo-inspect` (GitHub에 올라가 있어야 함 — 저장소 주인에게 확인).
+1. **코드:** `git switch main` 후 `git pull` (따로 브랜치를 바꿀 필요 없음).
 2. **API 키:** 저장소 맨 위(또는 `server/`)에 `.env` 파일을 만들고 `OPENAI_API_KEY=sk-...` 한 줄. **git에 올리지 않는다**(`.gitignore` 처리됨). 키는 저장소 주인에게 따로 받는다.
    키가 없으면 판별만 실패(앱 '판별 실패: API 키 없음')하고 비행·사진 보고는 된다. 비용은 `server/logs/llm_spend.csv`, 합계 $3에서 멈춤(`[incident] llm_stop_at_usd`). 한 장 약 $0.0004, 약 10초.
 3. **패키지:** 서버 실행 파일이 `openai`가 없으면 자동 설치한다(`run_server.bat`/`.sh`). 직접: `server/.venv` 에서 `pip install -r requirements.txt`.
