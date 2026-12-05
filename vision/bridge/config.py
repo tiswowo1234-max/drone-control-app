@@ -12,7 +12,9 @@ TEAMMATE_DIR = VISION_DIR / "teammate"
 MODES = ("esp32", "tt_down")
 # (v0.10) 사건 경보 모드: 서버가 ws /vision/video incident_mode로 바꾼다 (docs/api.md 15장).
 # photo_finder(조원 사진 찾기)는 설정 파일로만 고를 수 있는 시험용.
-INCIDENT_MODES = ("border", "slot", "tag")
+# (v0.11) tag_photo = mode 4: 태그 옆 고정 사진 (docs/api.md 16장)
+INCIDENT_MODES = ("border", "slot", "tag", "tag_photo")
+PHOTO_MODES = ("border", "tag_photo")   # 검은 테두리를 찾고 photo_rel·photo_capture를 처리하는 모드
 INCIDENT_METHODS = INCIDENT_MODES + ("photo_finder",)
 DEFAULT_ALERT_TAG_IDS = (0, 4, 16, 19)   # [incident] alert_tag_ids가 없을 때 (2026-11-30 사용자 선택)
 
@@ -34,7 +36,7 @@ class UgvConfig:
     tag_size_m: float = 0.08
     height_m: float = 0.15
     tag_yaw_deg: float = 0.0
-    follow_distance_m: float = 0.12
+    follow_distance_m: float = 0.06
     max_tilt_deg: float = 25.0
     log_every_s: float = 1.0
     max_height_err_m: float = 0.08
@@ -50,9 +52,19 @@ class InspectConfig:
     size_tol: float = 0.25            # 카메라로 계산한 바깥 크기 허용 비율
     max_border_gray: float = 100.0    # 테두리 띠 밝기 중앙값 상한
     min_contrast: float = 35.0        # 바깥 띠 밝기 - 테두리 띠 밝기 최소값
+    # (v0.11, api.md 16.4) 밝기 보정. 0이면 위의 절대값만 쓴다 (설정 파일에 키가 없을 때 = 예전 동작)
+    border_ratio_max: float = 0.0     # 밝기: 테두리 ≤ max(max_border_gray, 바깥 × 이 값)
+    min_contrast_ratio: float = 0.0   # 대비: (바깥 − 테두리) ≥ min(min_contrast, 바깥 × 이 값)
+    clahe: bool = False               # 국소 대비 보정(CLAHE)한 화면에서도 후보를 찾는다 (검사 밝기는 원본)
+    clahe_clip: float = 3.0           # CLAHE 세기 (클수록 대비를 세게 올림)
     edge_margin_px: float = 3.0       # 네 모서리가 화면 가장자리에서 이만큼 안쪽이어야 full_view
     crop_include_border: bool = False  # 보고 사진에 테두리 포함 여부
     capture_wait_s: float = 2.0       # 촬영 요청 뒤 좋은 장을 기다리는 최대 시간
+    # (2026-12-05) '확실히 인식' = 테두리가 다 보이는 인식이 capture_stable_window_s 안에 capture_stable_count번,
+    # 드론 기준 위치가 서로 capture_stable_cm 안. 1이면 예전처럼 첫 장을 바로 보냄
+    capture_stable_count: int = 1
+    capture_stable_window_s: float = 2.0
+    capture_stable_cm: float = 4.0
     photo_jpeg_quality: int = 90      # 보고 사진 JPEG 품질 (LLM 판별용이라 영상([video] jpeg_quality)보다 높게)
 
     @property
@@ -70,6 +82,16 @@ class InspectConfig:
     @property
     def inner_long_m(self) -> float:
         return self.photo_long_cm / 100
+
+
+@dataclass(frozen=True)
+class TagPhotoConfig:
+    """[tag_photo] mode 4: 태그 옆 고정 사진 (docs/api.md 16장). 사진 크기는 [inspect]."""
+    anchor_tag_id: int = 6
+    gap_cm: float = 0.0               # 태그 인쇄물 윗변 ~ 사진 바깥 테두리 간격
+    border_max_offset_cm: float = 8.0  # 테두리 중심이 태그로 계산한 사진 중심에서 이보다 멀면 다른 물체로 봄
+    tag_fix_max_age_s: float = 0.6    # (서버용, 연결 프로그램은 '그 장에서 측정한 자세'만 쓴다)
+    tag_fallback_after_frac: float = 0.5  # 촬영 요청 뒤 capture_wait_s × 이 비율이 지나도 테두리를 못 쓰면 태그 기준으로 자름
 
 
 @dataclass(frozen=True)
@@ -154,11 +176,12 @@ class Settings:
     inspect: InspectConfig = field(default_factory=InspectConfig)
     demo_photos: tuple[DemoPhoto, ...] = field(default_factory=tuple)
     alert_tag_ids: tuple[int, ...] = DEFAULT_ALERT_TAG_IDS   # (v0.10) [incident] alert_tag_ids — mode 3 경보 태그
+    tag_photo: TagPhotoConfig = field(default_factory=TagPhotoConfig)   # (v0.11) [tag_photo] mode 4
 
     @property
     def border_inspect(self) -> bool:
-        """(v0.9) 검은 테두리 사진 확인을 쓰는지: [incident] method = "border" 이고 [inspect] enabled."""
-        return self.method == "border" and self.inspect.enabled
+        """(v0.9) 검은 테두리 사진 확인을 쓰는지: [incident] method = "border"/"tag_photo" 이고 [inspect] enabled."""
+        return self.method in PHOTO_MODES and self.inspect.enabled
 
     def tt_camera_path(self) -> Path | None:
         if not self.tt_camera_file:
@@ -247,7 +270,7 @@ def load(path: Path | str = DEFAULT_SETTINGS) -> Settings:
         photo_search_period_s=float(br["photo_search_period_s"]),
         slots=tuple(slots), source=path, ugv=_ugv(raw.get("ugv")),
         inspect=_inspect(raw.get("inspect")), demo_photos=_demo_photos(raw.get("demo_photos", [])),
-        alert_tag_ids=alert_ids,
+        alert_tag_ids=alert_ids, tag_photo=_tag_photo(raw.get("tag_photo")),
     )
 
 
@@ -276,12 +299,36 @@ def _inspect(d: dict | None) -> InspectConfig:
         size_tol=float(d.get("size_tol", base.size_tol)),
         max_border_gray=float(d.get("max_border_gray", base.max_border_gray)),
         min_contrast=float(d.get("min_contrast", base.min_contrast)),
+        border_ratio_max=float(d.get("border_ratio_max", base.border_ratio_max)),
+        min_contrast_ratio=float(d.get("min_contrast_ratio", base.min_contrast_ratio)),
+        clahe=bool(d.get("clahe", base.clahe)),
+        clahe_clip=float(d.get("clahe_clip", base.clahe_clip)),
         edge_margin_px=float(d.get("edge_margin_px", base.edge_margin_px)),
         crop_include_border=bool(d.get("crop_include_border", base.crop_include_border)),
         capture_wait_s=float(d.get("capture_wait_s", base.capture_wait_s)),
+        capture_stable_count=max(1, int(d.get("capture_stable_count", base.capture_stable_count))),
+        capture_stable_window_s=float(d.get("capture_stable_window_s", base.capture_stable_window_s)),
+        capture_stable_cm=float(d.get("capture_stable_cm", base.capture_stable_cm)),
         photo_jpeg_quality=int(d.get("photo_jpeg_quality", base.photo_jpeg_quality)))
     if not 0 < cfg.photo_short_cm <= cfg.photo_long_cm or cfg.border_cm <= 0:
         raise ValueError("[inspect] photo_short_cm ≤ photo_long_cm, border_cm > 0 이어야 합니다")
+    if not (0 <= cfg.border_ratio_max < 1 and 0 <= cfg.min_contrast_ratio < 1):
+        raise ValueError("[inspect] border_ratio_max, min_contrast_ratio는 0 이상 1 미만이어야 합니다 (0 = 절대값만)")
+    return cfg
+
+
+def _tag_photo(d: dict | None) -> TagPhotoConfig:
+    if not d:
+        return TagPhotoConfig()
+    base = TagPhotoConfig()
+    cfg = TagPhotoConfig(
+        anchor_tag_id=int(d.get("anchor_tag_id", base.anchor_tag_id)),
+        gap_cm=float(d.get("gap_cm", base.gap_cm)),
+        border_max_offset_cm=float(d.get("border_max_offset_cm", base.border_max_offset_cm)),
+        tag_fix_max_age_s=float(d.get("tag_fix_max_age_s", base.tag_fix_max_age_s)),
+        tag_fallback_after_frac=float(d.get("tag_fallback_after_frac", base.tag_fallback_after_frac)))
+    if cfg.anchor_tag_id < 0 or cfg.gap_cm < 0 or cfg.border_max_offset_cm <= 0:
+        raise ValueError("[tag_photo] anchor_tag_id ≥ 0, gap_cm ≥ 0, border_max_offset_cm > 0 이어야 합니다")
     return cfg
 
 
@@ -298,7 +345,7 @@ def _ugv(u: dict | None) -> UgvConfig:
         enabled=bool(u.get("enabled", True)), tag_id=int(u["tag_id"]),
         tag_size_m=float(u["tag_size_cm"]) / 100, height_m=float(u.get("height_cm", 0.0)) / 100,
         tag_yaw_deg=float(u.get("tag_yaw_deg", 0.0)),
-        follow_distance_m=float(u.get("follow_distance_cm", 12.0)) / 100,
+        follow_distance_m=float(u.get("follow_distance_cm", 6.0)) / 100,
         max_tilt_deg=float(u.get("max_tilt_deg", 25.0)), log_every_s=float(u.get("log_every_s", 1.0)),
         max_height_err_m=float(u.get("max_height_err_cm", 8.0)) / 100)
     if cfg.tag_size_m <= 0:

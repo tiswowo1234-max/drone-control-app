@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from drone_server.backends.tello import TelloBackend, plan_step
-from drone_server.models import Pose
+from drone_server.models import BackendError, Pose
 from drone_server.positioning import DeadReckoningProvider, DroneFrame, SimFrame, SimTruthProvider, VisionProvider
 from drone_server.settings import SimCalibration, TelloCfg, load_settings
 
@@ -411,6 +411,28 @@ def test_overdue_reply_sends_keepalive_while_waiting():
     assert len(t.calls) == n + 1                              # 끄면(0) 보내지 않음 (sim 기본)
 
 
+
+def test_keepalive_while_takeoff_reply_is_late_only_if_airborne():
+    """2026-12-05 로그: takeoff 대답이 빠진 채 드론은 떴고, 20초 기다리는 동안 유지 신호가 없어 17~19초에 스스로 착륙
+    → 이륙 대답을 기다리는 중이라도 높이가 takeoff_verify_cm 이상이면 유지 신호를 보낸다."""
+    t = FakeRcTello()
+    b = make_backend(t, DeadReckoningProvider(Pose(0, 0, 0)),
+                     cfg=TelloCfg(go_axes="sdk", keepalive_s=5.0, stuck_keepalive_s=10.0, takeoff_verify_cm=30.0),
+                     frame=DroneFrame())
+    b._cmd, b._flying, b._taking_off, b._in_flight = t, False, True, 1
+    b._cmd_started_t = time.monotonic() - 11.0
+    b._raw = {"tof": 10, "h": 0}
+    b._maybe_keepalive()
+    assert ("rc", 0, 0, 0, 0) not in t.calls                  # 아직 바닥 → 보내지 않음
+    b._raw = {"tof": 82, "h": 70}
+    b._maybe_keepalive()
+    assert t.calls[-1] == ("rc", 0, 0, 0, 0)                  # 떠 있고 대답 11초째 없음 → 보냄
+    b._taking_off, b._stuck_ka_at = False, None
+    n = len(t.calls)
+    b._maybe_keepalive()
+    assert len(t.calls) == n                                  # 이륙 대기도 비행도 아니면 보내지 않음
+
+
 # ================================================================ 씹힌 명령 한 번 더 (수행 안 됐을 때만)
 
 class LostCmdTello(FakeRcTello):
@@ -458,6 +480,43 @@ class LostCmdTello(FakeRcTello):
 
     def rotate_counter_clockwise(self, deg):
         self._do("ccw", lambda: (self.calls.append(("ccw", deg)), setattr(self, "yaw", (self.yaw - deg) % 360)))
+
+
+class LostTakeoffTello(FakeRcTello):
+    """이륙은 하지만(높이가 오름) 대답이 빠짐 / 또는 아예 안 뜨고 대답도 없음."""
+
+    def __init__(self, lifts=True, **kw):
+        super().__init__(**kw)
+        self.lifts = lifts
+
+    def takeoff(self):
+        self.calls.append(("takeoff",))
+        if self.lifts:
+            self.flying, self.h, self.mode = True, 72.0, "Flying"
+        time.sleep(0.2)
+        raise RuntimeError("Command 'takeoff' was unsuccessful for 1 tries. Latest response:	"
+                           "'Aborting command 'takeoff'. Did not receive a response after 20 seconds'")
+
+
+@pytest.mark.parametrize("lifts", [True, False])
+def test_takeoff_with_lost_reply_checks_height(lifts, caplog):
+    caplog.set_level("WARNING", logger="drone_server.tello")
+
+    async def go():
+        t = LostTakeoffTello(lifts=lifts)
+        b = make_backend(t, DeadReckoningProvider(Pose(0, 0, 0)), cfg=TelloCfg(go_axes="sdk", takeoff_verify_cm=30.0),
+                         frame=DroneFrame())
+        await b.connect()
+        if lifts:
+            await b.takeoff()                                   # 떠 있으니 이륙 성공으로 보고 계속
+            assert b._flying and [c[0] for c in t.calls].count("takeoff") == 1   # 다시 보내지 않음
+        else:
+            with pytest.raises(BackendError):
+                await b.takeoff()                               # 안 떴으면 실패 그대로
+            assert not b._flying
+        await b.close()
+    asyncio.run(go())
+    assert ("이륙한 것으로 보고 계속" in caplog.text) is lifts
 
 
 def _lost_backend(t, provider, **cfg):

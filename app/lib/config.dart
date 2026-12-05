@@ -22,6 +22,7 @@ class AppConfig {
     this.car,
     this.incidentModes = kDefaultIncidentModes,
     this.alertTags = const [],
+    this.tagPhoto,
   });
 
   /// 바닥 지도의 실제 가로 길이 (cm)
@@ -58,6 +59,10 @@ class AppConfig {
 
   /// (v0.10 15.3) mode 3 경보 태그 번호와 지도 위치. 이전 서버면 빈 목록.
   final List<AlertTag> alertTags;
+
+  /// (v0.11 16장) mode 4 태그 옆 고정 사진의 자리. 태그 지도에 기준 태그가 없거나 이전 서버면 null
+  /// → 설정에서 mode 4를 고를 수 없고 지도에 그리지 않는다.
+  final TagPhoto? tagPhoto;
 
   /// 차(UGV) 제어 설정 (v0.8 13장). null이면 서버에 차 기능이 없음 → 차 버튼을 숨긴다.
   final CarConfig? car;
@@ -164,12 +169,55 @@ class AppConfig {
         for (final t in (j['alert_tags'] is List ? j['alert_tags'] : []))
           if (t is Map) AlertTag.fromJson(t.cast<String, dynamic>()),
       ].whereType<AlertTag>().toList(),
+      tagPhoto: TagPhoto.fromJson(j['tag_photo']),
     );
   }
 }
 
-/// 사건 경보 모드 기본 목록 (docs/api.md v0.10 15장). mode 1·2·3 순서.
-const kDefaultIncidentModes = ['border', 'slot', 'tag'];
+/// 사건 경보 모드 기본 목록 (docs/api.md v0.10 15장, v0.11 16장). mode 1·2·3·4 순서.
+const kDefaultIncidentModes = ['border', 'slot', 'tag', 'tag_photo'];
+
+/// mode 4 태그 옆 고정 사진의 자리 (docs/api.md v0.11 16.1 `config.tag_photo`).
+/// 서버가 태그 지도로 계산해 보낸다. 앱은 지도에 그리기만 한다.
+class TagPhoto {
+  const TagPhoto({
+    required this.anchorTagId,
+    required this.center,
+    this.axisDeg,
+    this.corners = const [],
+  });
+
+  /// 사진을 붙인 태그 번호 (기본 6)
+  final int anchorTagId;
+
+  /// 사진 중심 (cm)
+  final Offset center;
+
+  /// 사진 긴 변 방향 (지도 위쪽 0°, 시계 +). 모르면 null.
+  final double? axisDeg;
+
+  /// 바깥 테두리 네 모서리 (cm, TL·TR·BR·BL). 지도에 사각형으로 그린다.
+  final List<Offset> corners;
+
+  /// 형식이 잘못되면(null·번호·중심 없음) null
+  static TagPhoto? fromJson(Object? v) {
+    if (v is! Map) return null;
+    final id = v['anchor_tag_id'];
+    final c = _obj(v['center_cm']);
+    final cx = _num(c['x_cm']), cy = _num(c['y_cm']);
+    if (id is! num || cx == null || cy == null) return null;
+    return TagPhoto(
+      anchorTagId: id.toInt(),
+      center: Offset(cx, cy),
+      axisDeg: _num(v['axis_deg']),
+      corners: [
+        for (final p in (v['corners_cm'] is List ? v['corners_cm'] as List : const []))
+          if (p is List && p.length >= 2 && p[0] is num && p[1] is num)
+            Offset((p[0] as num).toDouble(), (p[1] as num).toDouble()),
+      ],
+    );
+  }
+}
 
 /// mode 3 경보 태그 하나 (docs/api.md v0.10 15.1 `config.alert_tags`)
 class AlertTag {

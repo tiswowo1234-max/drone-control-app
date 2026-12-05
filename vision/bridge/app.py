@@ -11,6 +11,10 @@
                         → (v0.10) 사건 경보 모드 3가지 중 지금 모드의 보고만 한다 (docs/api.md 15장):
                           border = 검은 테두리 사진(위), slot = S1~S4 슬롯 촬영, tag = 경보 태그(화면 전체에서 alert_tag_ids를 보면 보고).
                           처음 모드 = [incident] method, 서버가 ws incident_mode를 보내면 다음 장부터 그 모드로 바꾼다.
+                        → (v0.11) mode 4 tag_photo (docs/api.md 16장): border와 같이 테두리를 찾아 photo_rel을 보내고,
+                          촬영 요청(photo_capture + expected 사진 자리)이 오면 테두리로 자르거나(crop_source border),
+                          테두리를 못 쓰면 그 장의 측정 자세로 사진 자리를 투영해 자른다(crop_source tag). 고르는 규칙: handle_capture.
+                          못 찾은 이유는 상태 줄과 [사진 후보] 로그에 남긴다 (16.4).
 """
 from __future__ import annotations
 
@@ -42,17 +46,35 @@ from .alert_tags import OVERLAY_HOLD_S, TagAlert, load_tag_centers
 from .alert_tags import draw_overlay as draw_alert_overlay
 from .alert_tags import overlay_text as alert_overlay_text
 from .sources import FileSource, LocalTour, MjpegSource, ServerTruth, SyntheticSource, UdpH264Source
+from .tag_photo import PhotoPlace, draw_place, load_place, parse_expected, tag_crop
 from .ugv import UgvDetector, UgvPath, draw_overlay, overlay_text
 
 log = logging.getLogger("bridge")
 MODE_LABEL = {"esp32": "ESP32 카메라", "tt_down": "TT 하단 카메라"}
 INCIDENT_LABEL = {"border": "mode 1 검은 테두리 사진", "slot": "mode 2 S1~S4 슬롯", "tag": "mode 3 경보 태그",
-                  "photo_finder": "조원 사진 찾기(시험용)"}
+                  "tag_photo": "mode 4 태그 옆 고정 사진", "photo_finder": "조원 사진 찾기(시험용)"}
+PHOTO_MODES = cfgmod.PHOTO_MODES   # 검은 테두리를 찾는 모드 (border, tag_photo)
 UGV_LOST_S = 0.5   # 이 시간 동안 안 보여야 "놓침"으로 로그 (따라가기 단계에서 [ugv] 설정으로 옮길 예정)
 PHOTO_LOST_S = 0.5        # 검은 테두리 사진: 이 시간 동안 안 보여야 "놓침"으로 로그
 PHOTO_LOG_EVERY_S = 1.0   # 검은 테두리 사진이 보이는 동안 [사진] 줄 출력 간격
 NO_REF_HEIGHT_TOL = 0.5   # 높이 기준(거리 센서·위치 계산 높이)이 없을 때 비행 고도([limits] default_alt_cm) 대비 허용 비율 (느슨한 검사)
+PHOTO_CAND_LOG_EVERY_S = 1.0   # (v0.11) [사진 후보] 줄(모양·크기는 맞는데 밝기에서 떨어진 후보) 최대 출력 빈도
+PHOTO_REASON_HOLD_S = 2.0      # (v0.11) 상태 줄에 '못 찾은 이유'를 보여 주는 시간 (마지막으로 이유가 있던 장부터)
+                               #   (그 전에는 테두리를 기다림. 마감 때는 마지막 태그 기준 후보를 보냄)
 
+
+@dataclasses.dataclass
+class CaptureReq:
+    """서버 촬영 요청 photo_capture 하나 (명세 14.3, 16.3)."""
+    id: str
+    deadline: float                     # time.monotonic 기준 마감 (요청 + capture_wait_s)
+    mode: str                           # 요청을 받았을 때의 경보 모드 (border / tag_photo)
+    place: PhotoPlace | None = None     # mode 4 사진 자리 (서버 expected, 없으면 태그 지도로 계산)
+    started: float = 0.0
+    fallback: dict | None = None        # mode 4 태그 기준 자르기 후보 (가장 최근 장) — 마감 때 보냄
+    why_border: str = ""                # mode 4 마지막으로 테두리를 못 쓴 이유
+    why_tag: str = ""                   # mode 4 마지막으로 태그 기준을 못 쓴 이유
+    stable: list = dataclasses.field(default_factory=list)   # (2026-12-05) 테두리를 쓸 수 있던 장 (시각, 앞 m, 오른쪽 m) — '확실히 인식' 판단
 
 def encode_jpeg(img: np.ndarray, quality: int, max_kb: float | None = None, min_quality: int = 30) -> bytes:
     q = int(quality)
@@ -148,7 +170,15 @@ class Bridge:
         self.border_seen_at = -1e9
         self.last_photo_rel_post = -1e9
         self.last_border_log = -1e9
-        self._capture_req: tuple[str, float] | None = None   # (촬영 요청 id, 마감 시각 monotonic)
+        self.last_cand_log = -1e9                      # (v0.11) [사진 후보] 줄
+        self.border_reason: tuple[float, str] | None = None   # (v0.11) (화면 시각, 못 찾은 이유) — 상태 줄용
+        self._capture_req: CaptureReq | None = None
+        # (v0.11) mode 4 사진 자리: 서버 expected가 오면 그것, 그 전에는 태그 지도로 직접 계산 (명세 16.1과 같은 식)
+        self.tag_place: PhotoPlace | None = (
+            load_place(teammate.map_file("apriltag_map.json", s.extra_tags), s.tag_photo.anchor_tag_id,
+                       s.tag_photo.gap_cm, s.inspect) if s.inspect.enabled else None)
+        self.expected_place: PhotoPlace | None = None   # 서버가 마지막으로 보낸 expected
+        self.view_last = None                           # (화면 시각, CameraView) — 앱 영상에 사진 자리 그리기용
         self.video = VideoLink(s.server_url, self.request_mode, self.status_dict, self.dry,
                                on_drone_state=self.on_drone_state,
                                on_capture=self.request_capture if self.border is not None else None,
@@ -216,6 +246,8 @@ class Bridge:
         if a.tour:
             if self.s.method == "border":
                 spots = [d.center_m for d in self.s.demo_photos]
+            elif self.s.method == "tag_photo":   # (v0.11) 6번 태그 옆 사진 위 호버링
+                spots = [self.tag_place.center_m] if self.tag_place is not None else []
             elif self.s.method == "tag":   # (v0.10) 경보 태그 위 순회
                 spots = [c for c in (self.tag_alert.center(i) for i in self.alert_tag_ids) if c is not None]
             else:
@@ -235,7 +267,9 @@ class Bridge:
             if self.scene is None:
                 # (v0.9) [[demo_photos]] 검은 테두리 사진을 지도에 그린다. (v0.10) 경보 모드를 실행 중에 바꿀 수 있어
                 # [inspect] enabled면 모드와 상관없이 늘 그린다 (다른 모드에서는 무시될 뿐)
-                self.scene = MapScene(s.map_w_m, a.synthetic_map, s.extra_tags, s.demo_photos,
+                # (v0.11) mode 4 사진(태그 옆 고정)도 늘 그린다 — 실물처럼 모드와 상관없이 바닥에 놓여 있다
+                photos = tuple(s.demo_photos) + ((self.tag_place.demo_photo(),) if self.tag_place is not None else ())
+                self.scene = MapScene(s.map_w_m, a.synthetic_map, s.extra_tags, photos,
                                       s.inspect if s.inspect.enabled else None)
             w, h = s.frame_size(mode)
             if mode == "esp32":
@@ -243,7 +277,8 @@ class Bridge:
                 hfov = s.esp32_hfov_deg or CameraConfig().hfov_deg
             else:
                 hfov = s.tt_hfov_deg
-            cam = SyntheticCamera(self.scene, w, h, hfov, color=(mode == "esp32"), seed=a.seed)
+            cam = SyntheticCamera(self.scene, w, h, hfov, color=(mode == "esp32"), seed=a.seed,
+                                  tone=tuple(a.synthetic_tone) if a.synthetic_tone else None)
             fps = max(s.send_fps, s.pose_send_hz)
             truth = self._truth()
             label = f"({mode}, 참값: {'서버 /sim/truth' if isinstance(truth, ServerTruth) else '내장 경로'})"
@@ -330,18 +365,24 @@ class Bridge:
         self.incident_mode, self.alert_tag_ids = mode, tuple(ids)
         self.capture = self._make_capture(mode)
         self.border_last, self.border_was_seen = None, False
-        if mode != "border":
-            with self.lock:
-                if self._capture_req is not None:
-                    log.info("[사진] 경보 모드가 바뀌어 촬영 요청 %s를 버립니다", self._capture_req[0])
+        self.border_reason = None
+        with self.lock:
+            req = self._capture_req
+            if req is not None and req.mode != mode:   # 요청을 받은 모드를 떠나면 버린다
+                log.info("[사진] 경보 모드가 바뀌어 촬영 요청 %s를 버립니다", req.id)
                 self._capture_req = None
         self.tag_alert.set_ids(self.alert_tag_ids)
         self.tag_alert.reset()
         self.alert_last = None
         extra = f" (경보 태그 {', '.join(map(str, self.alert_tag_ids))})" if mode == "tag" else ""
         log.info("사건 경보 모드 %s → %s: %s%s", prev, mode, INCIDENT_LABEL.get(mode, mode), extra)
-        if mode == "border" and self.border is None:
-            log.warning("[inspect] enabled = false라 mode 1(검은 테두리 사진)은 아무것도 보고하지 않습니다")
+        if mode in PHOTO_MODES and self.border is None:
+            log.warning("[inspect] enabled = false라 %s은 아무것도 보고하지 않습니다", INCIDENT_LABEL[mode])
+        if mode == "tag_photo":
+            p = self.expected_place or self.tag_place
+            log.info("  사진 자리: %s", f"중심 ({p.center_m[0]:.3f}, {p.center_m[1]:.3f}) m, 위쪽 {p.axis_deg:.0f}° "
+                     f"({'서버 expected' if p.source == 'server' else f'{self.s.tag_photo.anchor_tag_id}번 태그로 계산'})"
+                     if p is not None else "모름 (태그 지도에 anchor 태그 없음 — 서버 expected를 기다림)")
         self.push_status(force=True)
 
     def status_dict(self) -> dict:
@@ -375,7 +416,11 @@ class Bridge:
                     u = None
                 img = draw_overlay(f.image, u) if u is not None else f.image
                 inc_mode = self.incident_mode
-                b = self.border_last if inc_mode == "border" else None
+                if inc_mode == "tag_photo":   # (v0.11) 사진 자리(expected)를 자홍색으로 — 최근 0.5초 안의 드론 자세로 투영
+                    place, vl = self.expected_place or self.tag_place, self.view_last
+                    if place is not None and vl is not None and f.mono - vl[0] <= 0.5:
+                        img = draw_place(img, vl[1], place)
+                b = self.border_last if inc_mode in PHOTO_MODES else None
                 if b is not None and f.mono - b.t > 0.5:
                     b = None
                 if b is not None and b.seen:
@@ -390,7 +435,7 @@ class Bridge:
                 if self.ugv is not None:
                     img = overlay_text(img, u)   # 0.5초 안에 본 UGV면 숫자, 아니면 빨간 "UGV --"
                     row = 1
-                if self.border is not None and inc_mode == "border":
+                if self.border is not None and inc_mode in PHOTO_MODES:
                     img = border_overlay_text(img, b, row=row)
                 elif inc_mode == "tag":
                     img = alert_overlay_text(img, al, row=row)
@@ -575,31 +620,73 @@ class Bridge:
 
     # ------------------------------------------------------------ (v0.9) 검은 테두리 사진 확인
 
-    def request_capture(self, cap_id) -> None:
-        """서버 촬영 요청 photo_capture (ws 스레드에서 호출) → 처리 스레드가 capture_wait_s 안에 좋은 장을 골라 보낸다."""
+    def request_capture(self, cap_id, expected=None) -> None:
+        """서버 촬영 요청 photo_capture (ws 스레드에서 호출) → 처리 스레드가 capture_wait_s 안에 좋은 장을 골라 보낸다.
+        (v0.11) mode 4면 expected(사진 자리, 명세 16.3)를 받는다. 없거나 형식이 틀리면 지난번 서버 expected,
+        그것도 없으면 태그 지도로 계산한 자리를 쓴다."""
         cap_id = str(cap_id) if cap_id is not None else ""
+        now = time.monotonic()
+        wait = self.s.inspect.capture_wait_s
+        bad_expected = False
         with self.lock:
             # 아직 적용 전인 모드 전환 요청도 본다 (incident_mode 바로 뒤에 photo_capture가 올 수 있다)
             mode = self.requested_incident[0] if self.requested_incident is not None else self.incident_mode
-            if mode != "border":
-                log.warning("[사진] 촬영 요청 %s 무시: 지금 경보 모드가 %s라 검은 테두리 사진 촬영을 하지 않습니다",
-                            cap_id or "(id 없음)", INCIDENT_LABEL.get(mode, mode))
-                return
-            self._capture_req = (cap_id, time.monotonic() + self.s.inspect.capture_wait_s)
-        log.info("[사진] 촬영 요청 %s — %.1f초 안에 테두리가 다 보이는 장을 찾아 보냅니다", cap_id or "(id 없음)",
-                 self.s.inspect.capture_wait_s)
+            if mode in PHOTO_MODES:
+                place = None
+                if mode == "tag_photo":
+                    place = parse_expected(expected)
+                    if place is not None:
+                        self.expected_place = place
+                    else:
+                        bad_expected = expected is not None
+                        place = self.expected_place or self.tag_place
+                self._capture_req = CaptureReq(cap_id, now + wait, mode, place, now)
+        if mode not in PHOTO_MODES:
+            log.warning("[사진] 촬영 요청 %s 무시: 지금 경보 모드가 %s라 사진 촬영을 하지 않습니다",
+                        cap_id or "(id 없음)", INCIDENT_LABEL.get(mode, mode))
+            return
+        if bad_expected:
+            log.warning("[사진] 촬영 요청 %s의 expected 형식이 이상합니다: %r — 태그 지도로 계산한 사진 자리를 씁니다",
+                        cap_id, expected)
+        if mode == "border":
+            log.info("[사진] 촬영 요청 %s — %.1f초 안에 테두리가 다 보이는 장을 찾아 보냅니다", cap_id or "(id 없음)", wait)
+        else:
+            pl = self._capture_req.place if self._capture_req is not None else None
+            where = (f"사진 자리 ({pl.center_m[0]:.3f}, {pl.center_m[1]:.3f}) m ({'서버' if pl.source == 'server' else '태그 지도'})"
+                     if pl is not None else "사진 자리 모름")
+            log.info("[사진] 촬영 요청 %s (mode 4) — %.1f초 안에 테두리로, 못 쓰면 %.1f초 뒤부터 태그 기준으로 잘라 보냅니다. %s",
+                     cap_id or "(id 없음)", wait, wait * self.s.tag_photo.tag_fallback_after_frac, where)
+
+    def _take_capture(self, req: CaptureReq) -> bool:
+        """이 요청을 처리했다고 표시 (그 사이 새 요청이 왔으면 False)."""
+        with self.lock:
+            if self._capture_req is req:
+                self._capture_req = None
+                return True
+            return False
 
     def capture_tick(self, now: float) -> None:
-        """촬영 요청 마감 확인: 마감까지 좋은 장이 없으면 보내지 않는다 (서버가 capture_timeout_s로 실패 처리)."""
+        """촬영 요청 마감 확인: 마감까지 좋은 장이 없으면 보내지 않는다 (서버가 capture_timeout_s로 실패 처리).
+        (v0.11) mode 4는 마감 때 태그 기준 후보(가장 최근 장)가 있으면 그것을 보낸다."""
         with self.lock:
             req = self._capture_req
-            if req is None or now <= req[1]:
+            if req is None or now <= req.deadline:
                 return
             self._capture_req = None
+        wait = self.s.inspect.capture_wait_s
+        if req.mode == "tag_photo":
+            if req.fallback is not None:
+                log.info("[사진] 촬영 %s: 마감까지 테두리를 못 씀 (%s) → 태그 기준으로 자른 사진을 보냅니다",
+                         req.id, req.why_border or "안 보임")
+                self._send_photo(req.fallback)
+                return
+            log.warning("[사진] 촬영 요청 %s: %.1f초 안에 보낼 장이 없어 보내지 않습니다 (테두리: %s / 태그 기준: %s)",
+                        req.id, wait, req.why_border or "안 보임", req.why_tag or "시도 못 함")
+            return
         b = self.border_last
         why = "사진이 안 보임" if b is None or not b.seen else "테두리가 화면 가장자리에 걸림"
         log.warning("[사진] 촬영 요청 %s: %.1f초 안에 테두리가 다 보이는 장이 없어 보내지 않습니다 (%s)",
-                    req[0], self.s.inspect.capture_wait_s, why)
+                    req.id, wait, why)
 
     def border_ref_height(self, res) -> tuple[float | None, float | None]:
         """크기 검사용 카메라~바닥 높이 기준과 허용 비율.
@@ -612,16 +699,19 @@ class Bridge:
             return float(res.z_m), None
         return self.s.default_alt_m, NO_REF_HEIGHT_TOL
 
-    def border_incident_payload(self, b, res, image, ts: float, cap_id: str) -> dict:
-        """POST /vision/incident 본문 (명세 9.1 + 14.3: method border, capture_id, slot·place null)."""
-        crop = rectify(image, b, self.s.inspect, self.s.crop_width_px)
+    def photo_incident_payload(self, crop, method: str, cap_id: str, xy, res, ts: float,
+                               crop_source: str | None = None) -> dict:
+        """POST /vision/incident 본문 (명세 9.1 + 14.3/16.3: method border/tag_photo, capture_id, slot·place null,
+        mode 4는 crop_source). xy = 사진 중심 지도 위치 (모르면 None)."""
         jpg = encode_jpeg(crop, self.s.inspect.photo_jpeg_quality, self.s.max_photo_kb)
-        p = {"ts": round(ts, 3), "mode": self.mode, "method": "border", "capture_id": cap_id,
+        p = {"ts": round(ts, 3), "mode": self.mode, "method": method, "capture_id": cap_id,
              "slot": None, "place": None}
-        if b.x_m is not None and b.y_m is not None:
-            p["x_m"], p["y_m"] = round(b.x_m, 4), round(b.y_m, 4)
+        if crop_source is not None:
+            p["crop_source"] = crop_source
+        if xy is not None:
+            p["x_m"], p["y_m"] = round(float(xy[0]), 4), round(float(xy[1]), 4)
             try:
-                lat, lon = self._geo().map_to_latlon(b.x_m, b.y_m)
+                lat, lon = self._geo().map_to_latlon(float(xy[0]), float(xy[1]))
                 p["lat"], p["lon"] = round(lat, 7), round(lon, 7)
             except Exception as e:   # 위경도는 없어도 서버가 x_m, y_m으로 채운다
                 log.debug("위경도 계산 실패: %s", e)
@@ -634,8 +724,112 @@ class Bridge:
         p["detection"] = None
         return p
 
-    def process_border(self, f, res) -> None:
-        """검은 테두리 사진 찾기 → POST /vision/photo_rel, 로그, 촬영 요청이 있으면 사진 보고."""
+    def border_incident_payload(self, b, res, image, ts: float, cap_id: str, place: PhotoPlace | None = None,
+                                method: str = "border") -> dict:
+        """테두리로 자른 사진의 보고 본문. place(mode 4)가 있으면 위쪽 = 태그에서 먼 쪽(드론 지도 방향을 알 때),
+        지도 위치를 모르면 사진 자리 중심."""
+        crop = rectify(image, b, self.s.inspect, self.s.crop_width_px,
+                       up_map_deg=place.axis_deg if place is not None else None)
+        xy = (b.x_m, b.y_m) if b.x_m is not None else (place.center_m if place is not None else None)
+        return self.photo_incident_payload(crop, method, cap_id, xy, res, ts,
+                                           crop_source="border" if method == "tag_photo" else None)
+
+    def _send_photo(self, item: dict) -> None:
+        """촬영 사진 보내기 (item = {"payload", "log"})."""
+        payload = item["payload"]
+        self.counts["photos"] += 1
+        self.counts["incidents"] += 1
+        log.info("[사진] %s", item["log"])
+        if self.save_dir:
+            name = f"{time.strftime('%H%M%S')}_{self.mode}_{payload.get('capture_id') or 'photo'}" \
+                   f"{'_' + payload['crop_source'] if payload.get('crop_source') else ''}.jpg"
+            (self.save_dir / name).write_bytes(base64.b64decode(payload["photo_jpeg_b64"]))
+            log.info("  저장: %s", self.save_dir / name)
+        self.sender.send_incident(payload)
+
+    def tag_photo_border_ok(self, b, place: PhotoPlace | None) -> tuple[bool, str]:
+        """mode 4: 이 장의 테두리로 잘라도 되는지 (명세 16.3) — 다 보이고, 지도 중심을 알면 사진 자리에서
+        [tag_photo] border_max_offset_cm 안. 지도 중심을 모르면(그 장에서 드론 위치 측정 못 함) 테두리를 믿는다."""
+        if b is None or not b.seen:
+            return False, "안 보임" + (f" — {b.status}" if b is not None and b.status else "")
+        if not b.full_view:
+            return False, "화면 가장자리에 걸림"
+        if place is None or b.x_m is None:
+            return True, ""
+        d_cm = math.hypot(b.x_m - place.center_m[0], b.y_m - place.center_m[1]) * 100
+        lim = self.s.tag_photo.border_max_offset_cm
+        if d_cm > lim:
+            return False, f"사진 자리에서 {d_cm:.0f}cm 떨어짐 (> {lim:g}cm, 다른 물체로 봄)"
+        return True, ""
+
+    def border_stable(self, req: CaptureReq, b, t: float) -> tuple[bool, str]:
+        """(2026-12-05) 이 장까지 테두리를 '확실히' 봤는가: capture_stable_window_s 안에 capture_stable_count번,
+        드론 기준 위치가 이 장과 capture_stable_cm 안. (확실, 상태 설명)"""
+        c = self.s.inspect
+        req.stable = [s for s in req.stable if t - s[0] <= c.capture_stable_window_s]
+        req.stable.append((t, b.forward_m, b.right_m))
+        near = [s for s in req.stable if math.hypot(s[1] - b.forward_m, s[2] - b.right_m) * 100 <= c.capture_stable_cm]
+        return len(near) >= c.capture_stable_count, f"{len(near)}/{c.capture_stable_count}번"
+
+    def handle_capture(self, f, res, b) -> None:
+        """촬영 요청이 있으면 이 장으로 보낼 수 있는지 본다.
+        - border: 테두리가 다 보이는 첫 장을 펴서 보낸다 (14.3).
+        - tag_photo (16.3): 테두리를 쓸 수 있으면(tag_photo_border_ok) 바로 테두리로(crop_source border).
+          못 쓰면 그 장의 측정 자세로 사진 자리를 투영해 자른 것을 후보로 두고(가장 최근 장),
+          요청 뒤 capture_wait_s × [tag_photo] tag_fallback_after_frac가 지났으면 바로, 아니면 마감(capture_tick) 때 보낸다(crop_source tag)."""
+        with self.lock:
+            req = self._capture_req
+        now = time.monotonic()
+        if req is None or now > req.deadline:
+            return
+        if req.mode == "border":
+            if b is None or not (b.seen and b.full_view):
+                return
+            sure, cnt = self.border_stable(req, b, f.mono)
+            if not sure or not self._take_capture(req):
+                return
+            payload = self.border_incident_payload(b, res, f.image, f.ts, req.id)
+            where = f"지도 ({b.x_m:.3f}, {b.y_m:.3f}) m" if b.x_m is not None else "지도 위치 모름"
+            self._send_photo({"payload": payload, "log": f"촬영 {req.id} 보냄 (테두리 {cnt} 확인): 높이 {b.height_m * 100:.0f}cm, 위쪽 = "
+                              f"{'지도 위쪽' if b.axis_map_deg is not None else '드론 앞쪽'}, {where}"})
+            return
+        place = req.place
+        ok, why_b = self.tag_photo_border_ok(b, place)
+        if ok:
+            sure, cnt = self.border_stable(req, b, f.mono)
+            if not sure:
+                req.why_border = f"아직 확실하지 않음 ({cnt})"
+                return
+            if not self._take_capture(req):
+                return
+            payload = self.border_incident_payload(b, res, f.image, f.ts, req.id, place, method="tag_photo")
+            up = ("태그에서 먼 쪽" if place is not None else "지도 위쪽") if b.axis_map_deg is not None else "드론 앞쪽"
+            where = f"지도 ({b.x_m:.3f}, {b.y_m:.3f}) m" if b.x_m is not None else "지도 위치 모름(사진 자리 중심으로 보냄)"
+            self._send_photo({"payload": payload, "log": f"촬영 {req.id} 보냄 (mode 4, 테두리로 자름, {cnt} 확인): 높이 "
+                              f"{b.height_m * 100:.0f}cm, 위쪽 = {up}, {where}"})
+            return
+        req.why_border = why_b
+        if place is None:
+            req.why_tag = "사진 자리 모름 (expected 없음, 태그 지도에 anchor 태그 없음)"
+            return
+        if not (res.ok and res.measured and res.view is not None):
+            req.why_tag = "이 장에서 드론 위치를 측정하지 못함 (태그 안 보임)"
+            return
+        crop, quad, why_t = tag_crop(f.image, res.view, place, self.s.inspect, self.s.crop_width_px,
+                                     self.s.inspect.edge_margin_px)
+        if crop is None:
+            req.why_tag = why_t
+            return
+        short_px = min(float(np.linalg.norm(quad[(k + 1) % 4] - quad[k])) for k in range(4))
+        payload = self.photo_incident_payload(crop, "tag_photo", req.id, place.center_m, res, f.ts, crop_source="tag")
+        req.fallback = {"payload": payload,
+                        "log": f"촬영 {req.id} 보냄 (mode 4, 태그 기준으로 자름 — 테두리 {why_b}): 드론 "
+                               f"({res.x_m:.3f}, {res.y_m:.3f}) m, 화면 속 짧은 변 {short_px:.0f}px, 위쪽 = 태그에서 먼 쪽"}
+        if now - req.started >= self.s.inspect.capture_wait_s * self.s.tag_photo.tag_fallback_after_frac and self._take_capture(req):
+            self._send_photo(req.fallback)
+
+    def process_border(self, f, res):
+        """검은 테두리 사진 찾기 → POST /vision/photo_rel, 로그 (못 찾은 이유 포함). 결과(BorderResult)를 돌려준다."""
         h, w = f.image.shape[:2]
         K, dist = self.localizer.camera_matrix(w, h)
         ref, ref_tol = self.border_ref_height(res)
@@ -649,6 +843,19 @@ class Bridge:
             if f.mono - self.last_photo_rel_post >= 1.0 / self.s.pose_send_hz:
                 self.last_photo_rel_post = f.mono
                 self.sender.send_photo_rel(b.payload(f.ts, self.mode))
+        elif b.status:
+            self.border_reason = (f.mono, b.status)
+            # (v0.11, 16.4) 모양·크기는 맞는데 밝기에서 떨어진 후보 → 실물 조정용 한 줄 (초당 1번까지, 후보가 없으면 조용히)
+            if b.plausible and f.mono - self.last_cand_log >= PHOTO_CAND_LOG_EVERY_S:
+                self.last_cand_log = f.mono
+                if b.outside_gray > 0:
+                    bright = f"밝기 테두리 {b.border_gray:.0f} / 바깥 {b.outside_gray:.0f}"
+                elif b.border_gray > 0:
+                    bright = f"밝기 테두리 {b.border_gray:.0f} / 바깥 화면 밖"
+                else:
+                    bright = "밝기 못 잼"
+                refs = f"{ref * 100:.0f}cm{' (느슨)' if ref_tol else ''}" if ref else "없음"
+                log.info("[사진 후보] %s — %s, 짧은 변 %.0fpx, 높이 기준 %s", b.status, bright, b.short_px, refs)
         if b.seen and not self.border_was_seen:
             self.border_was_seen = True
             self.last_border_log = f.mono
@@ -659,26 +866,7 @@ class Bridge:
         elif b.seen and f.mono - self.last_border_log >= PHOTO_LOG_EVERY_S:
             self.last_border_log = f.mono
             log.info("[사진] %s", b.line())
-        # 촬영 요청이 있으면 테두리가 다 보이는 첫 장을 펴서 보낸다
-        with self.lock:
-            req = self._capture_req
-            if req is not None and b.seen and b.full_view and time.monotonic() <= req[1]:
-                self._capture_req = None
-            else:
-                req = None
-        if req is None:
-            return
-        payload = self.border_incident_payload(b, res, f.image, f.ts, req[0])
-        self.counts["photos"] += 1
-        self.counts["incidents"] += 1
-        where = f"지도 ({b.x_m:.3f}, {b.y_m:.3f}) m" if b.x_m is not None else "지도 위치 모름"
-        log.info("[사진] 촬영 %s 보냄: 높이 %.0fcm, 위쪽 = %s, %s", req[0], b.height_m * 100,
-                 "지도 위쪽" if b.axis_map_deg is not None else "드론 앞쪽", where)
-        if self.save_dir:
-            name = f"{time.strftime('%H%M%S')}_{self.mode}_{req[0] or 'photo'}.jpg"
-            (self.save_dir / name).write_bytes(base64.b64decode(payload["photo_jpeg_b64"]))
-            log.info("  저장: %s", self.save_dir / name)
-        self.sender.send_incident(payload)
+        return b
 
     # ------------------------------------------------------------ (v0.10) mode 3 경보 태그
 
@@ -734,8 +922,11 @@ class Bridge:
         self.counts["frames"] += 1
         if self.ugv is not None:
             self.process_ugv(f, res)
-        if self.border is not None and self.incident_mode == "border":
-            self.process_border(f, res)
+        if self.incident_mode in PHOTO_MODES:
+            b = self.process_border(f, res) if self.border is not None else None
+            if res.ok and res.view is not None:
+                self.view_last = (f.mono, res.view)   # (v0.11) 앱 영상에 mode 4 사진 자리 그리기용
+            self.handle_capture(f, res, b)
         if self.incident_mode == "tag":
             self.process_tag_alert(f, res)
         now = time.monotonic()
@@ -780,6 +971,16 @@ class Bridge:
                         log.info("  저장: %s", self.save_dir / name)
                     self.sender.send_incident(payload)
 
+    def photo_status_text(self) -> str:
+        """상태 줄의 사진 부분. 안 보이면 최근 PHOTO_REASON_HOLD_S 안의 못 찾은 이유 (후보가 없었으면 이유 없이)."""
+        b = self.border_last
+        seen = b is not None and b.seen
+        txt = "사진 보임" if seen else "사진 안 보임"
+        r = self.border_reason
+        if not seen and r is not None and time.monotonic() - r[0] <= PHOTO_REASON_HOLD_S:
+            txt += f" — {r[1]}"
+        return txt + f" (인식 {self.counts['photo_seen']}장, 촬영 {self.counts['photos']})"
+
     def _print_status(self):
         ok, msg = self.source.status() if self.source else (False, "")
         r = self.last_result
@@ -791,10 +992,8 @@ class Bridge:
             u = self.ugv_last
             ugv = f" | UGV {'보임' if u is not None and u.seen else '안 보임'} (인식 {self.counts['ugv']}장)"
         ugv += f" | 경보모드 {self.incident_mode}"
-        if self.border is not None and self.incident_mode == "border":
-            b = self.border_last
-            ugv += (f" | 사진 {'보임' if b is not None and b.seen else '안 보임'} (인식 {self.counts['photo_seen']}장, "
-                    f"촬영 {self.counts['photos']})")
+        if self.border is not None and self.incident_mode in PHOTO_MODES:
+            ugv += f" | {self.photo_status_text()}"
         elif self.incident_mode == "tag":
             a = self.alert_last
             now_seen = a is not None and time.monotonic() - a.t <= OVERLAY_HOLD_S
@@ -864,7 +1063,10 @@ def parse_args(argv=None):
                    help="서버 없이 합성 카메라 참값 고정: X Y [Z YAW] (m, 도)")
     p.add_argument("--tour", action="store_true",
                    help="서버 없이 합성 카메라: 이륙 지점 → (border 방식) [[demo_photos]] / (slot 방식) 슬롯 S1~S4 / "
-                        "(tag 방식) 경보 태그 위 호버링 순회")
+                        "(tag 방식) 경보 태그 / (tag_photo 방식) 태그 옆 고정 사진 위 호버링 순회")
+    p.add_argument("--synthetic-tone", type=float, nargs=2, metavar=("BLACK", "WHITE"),
+                   help="합성 카메라 화면 열화: 밝기 0~255를 BLACK~WHITE로 줄임 (예: 110 245 → 인쇄 검정이 약 123). "
+                        "자동 노출·반사로 검정이 회색이 된 실물 화면 흉내 — 밝기 보정 시험용 (명세 16.4)")
     p.add_argument("--tour-speed", type=float, default=0.3, help="--tour 이동 속도 m/s")
     p.add_argument("--tour-hover", type=float, default=4.0, help="--tour 슬롯 위에서 머무는 초")
     p.add_argument("--ugv", type=float, nargs="+", metavar="V",

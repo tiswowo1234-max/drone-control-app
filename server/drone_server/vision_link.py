@@ -216,14 +216,17 @@ class VisionLink:
         except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
             log.info("incident_mode send failed: %r", e)
 
-    async def request_capture(self, cap_id: str) -> bool:
-        """사진 확인 촬영 요청 (api.md 14.3) → 연결 프로그램. 보냈으면 True (연결 없음·실패면 False)."""
+    async def request_capture(self, cap_id: str, expected: dict | None = None) -> bool:
+        """사진 확인 촬영 요청 (api.md 14.3) → 연결 프로그램. 보냈으면 True (연결 없음·실패면 False).
+        expected: mode 4 사진 위치 (16.3, m) — 테두리를 못 찾으면 연결 프로그램이 이걸 투영해 자른다."""
         ws = self.bridge
         if ws is None:
             return False
+        msg = {"type": "photo_capture", "id": cap_id}
+        if expected is not None:
+            msg["expected"] = expected
         try:
-            await asyncio.wait_for(ws.send_text(json.dumps({"type": "photo_capture", "id": cap_id})),
-                                   BRIDGE_SEND_TIMEOUT_S)
+            await asyncio.wait_for(ws.send_text(json.dumps(msg)), BRIDGE_SEND_TIMEOUT_S)
             return True
         except Exception as e:  # noqa: BLE001 — 끊긴 연결은 수신 루프에서 정리
             log.info("photo_capture send failed: %r", e)

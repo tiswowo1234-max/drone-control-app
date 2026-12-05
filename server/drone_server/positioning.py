@@ -188,6 +188,14 @@ class VisionProvider(PositionProvider):
         with self._lock:
             return self._seq
 
+    def last_fix(self) -> tuple[float, float, float | None, float] | None:
+        """마지막으로 받아들인 카메라 위치 (x_cm, y_cm, yaw|None, 받은 시각 monotonic). 없으면 None.
+        mode 4 태그 기준 정렬이 '측정된' 위치만 쓰려고 부른다 (추정값과 섞지 않음)."""
+        with self._lock:
+            if self._fix is None or self._fix_at is None:
+                return None
+            return self._fix[0], self._fix[1], self._fix[2], self._fix_at
+
     def fixes_since(self, seq: int, min_confidence: float = 0.0) -> int:
         """번호 seq 이후 받은 카메라 위치 중 신뢰도가 min_confidence 이상(또는 신뢰도 없음)인 개수."""
         with self._lock:

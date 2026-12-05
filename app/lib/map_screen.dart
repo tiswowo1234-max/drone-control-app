@@ -41,6 +41,9 @@ class _MapScreenState extends State<MapScreen> {
   /// 위치 추적 카메라 전환 명령을 보내고 응답을 기다리는 중
   bool _switchingMode = false;
 
+  /// (v0.11) '사진 확인' 명령을 보내고 응답을 기다리는 중
+  bool _photoChecking = false;
+
   /// 차(UGV) 조종 모드 (v0.8). 켜면 지도를 눌러 차 경로점을 찍고, 아래에 차 조종 패널이 보인다.
   bool _carMode = false;
 
@@ -72,7 +75,7 @@ class _MapScreenState extends State<MapScreen> {
         final markerIssue = _marker == null ? null : checkTarget(config, _marker!);
         // 서버가 차 기능을 끈 채로 다시 연결되면 차 모드도 끈다
         final carMode = _carMode && config.car != null;
-        // v0.10 15장: 사건 경보 모드에 따라 지도에 슬롯(mode 2)·경보 태그(mode 3)를 그린다
+        // v0.10 15장: 사건 경보 모드에 따라 지도에 슬롯(mode 2)·경보 태그(mode 3)·태그 옆 사진(mode 4, v0.11)을 그린다
         final incidentMode = effectiveIncidentMode(config, st);
         return Scaffold(
           appBar: AppBar(
@@ -120,7 +123,7 @@ class _MapScreenState extends State<MapScreen> {
           body: SafeArea(
             child: Column(
               children: [
-                _banner(st),
+                _banner(st, config, incidentMode),
                 Expanded(
                   child: Stack(
                     children: [
@@ -139,6 +142,7 @@ class _MapScreenState extends State<MapScreen> {
                                   }),
                           showSlots: incidentMode == 'slot',
                           alertTags: incidentMode == 'tag' ? config.alertTags : const [],
+                          tagPhoto: incidentMode == 'tag_photo' ? config.tagPhoto : null,
                           onSlotTap: (_sending || carMode || incidentMode != 'slot')
                               ? null
                               : _dispatchToSlot,
@@ -187,7 +191,7 @@ class _MapScreenState extends State<MapScreen> {
                   if (_marker != null)
                     _dispatchPanel(config, st, markerIssue, incidentMode)
                   else
-                    _mainButtons(config),
+                    _mainButtons(config, st, incidentMode),
                 ],
                 _controlButtons(config, st),
               ],
@@ -200,7 +204,7 @@ class _MapScreenState extends State<MapScreen> {
 
   // ---------------------------------------------------------------- 경고 배너
 
-  Widget _banner(DroneState? st) {
+  Widget _banner(DroneState? st, AppConfig config, String incidentMode) {
     if (!_c.online) {
       final connecting = _c.status == LinkStatus.connecting;
       return _bannerBox(
@@ -223,11 +227,15 @@ class _MapScreenState extends State<MapScreen> {
     }
     if (st != null && st.mode == 'inspecting') {
       // v0.9 14장: 출동 중 검은 테두리 사진을 발견해 멈추고 정렬·하강·촬영하는 중
+      // v0.11 16장: mode 4 '사진 확인' 버튼 → 태그 옆 고정 사진으로 날아가 정렬·촬영하는 중
+      final anchor = config.tagPhoto?.anchorTagId;
       return _bannerBox(
         key: const Key('inspecting-banner'),
         color: Colors.purple.shade700,
         icon: Icons.center_focus_strong,
-        title: '사진 확인 중 — 검은 테두리 사진 위에서 정렬·촬영',
+        title: incidentMode == 'tag_photo'
+            ? '사진 확인 중 — ${anchor == null ? '태그' : '$anchor번 태그'} 옆 사진으로 가서 정렬·촬영'
+            : '사진 확인 중 — 검은 테두리 사진 위에서 정렬·촬영',
         detail: '끝나면 비행 고도로 올라가 호버링합니다. 멈추려면 정지 버튼.',
       );
     }
@@ -348,6 +356,7 @@ class _MapScreenState extends State<MapScreen> {
     final color = switch (incidentMode) {
       'slot' => Colors.indigo.shade700,
       'tag' => Colors.red.shade700,
+      'tag_photo' => Colors.brown.shade700,
       _ => Colors.purple.shade700,
     };
     return Material(
@@ -379,38 +388,111 @@ class _MapScreenState extends State<MapScreen> {
 
   // ---------------------------------------------------------------- 출동
 
-  Widget _mainButtons(AppConfig config) {
+  Widget _mainButtons(AppConfig config, DroneState? st, String incidentMode) {
+    // v0.11 16.2: mode 4면 '사진 확인' 버튼을 출동 옆에 단다
+    final photoMode = incidentMode == 'tag_photo';
+    final photoBlocked = photoMode ? _photoCheckBlocked(config, st) : null;
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: _bigButton(
-              key: const Key('btn-dispatch'),
-              label: '출동',
-              icon: Icons.flight_takeoff,
-              color: Colors.indigo,
-              onPressed: () => setState(() {
-                _marker = Offset(config.mapWidthCm / 2, config.mapHeightCm / 2);
-                _markerSlot = null;
-              }),
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 56,
-            child: OutlinedButton.icon(
-              key: const Key('btn-emergency'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.red.shade800,
-                side: BorderSide(color: Colors.red.shade800, width: 2),
+          Row(
+            children: [
+              Expanded(
+                child: _bigButton(
+                  key: const Key('btn-dispatch'),
+                  label: '출동',
+                  icon: Icons.flight_takeoff,
+                  color: Colors.indigo,
+                  onPressed: () => setState(() {
+                    _marker = Offset(config.mapWidthCm / 2, config.mapHeightCm / 2);
+                    _markerSlot = null;
+                  }),
+                ),
               ),
-              onPressed: _confirmEmergency,
-              icon: const Icon(Icons.dangerous),
-              label: const Text('비상 정지'),
-            ),
+              const SizedBox(width: 8),
+              if (photoMode) ...[
+                Expanded(
+                  child: _bigButton(
+                    key: const Key('btn-photo-check'),
+                    label: _photoChecking
+                        ? '전송 중…'
+                        : (st?.mode == 'inspecting' ? '사진 확인 중' : '사진 확인'),
+                    icon: Icons.center_focus_strong,
+                    color: Colors.brown.shade700,
+                    onPressed: photoBlocked == null ? () => _photoCheck(config, st!) : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              _emergencyButton(),
+            ],
           ),
+          if (photoBlocked != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text('사진 확인: $photoBlocked',
+                  key: const Key('photo-check-blocked'),
+                  style: const TextStyle(color: Colors.black54, fontSize: 12)),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// '사진 확인'을 누를 수 없는 이유 (null이면 누를 수 있음). 서버가 거부할 상태를 미리 막는다 (최종 검사는 서버).
+  String? _photoCheckBlocked(AppConfig config, DroneState? st) {
+    if (!_c.online) return '서버에 연결되어 있지 않습니다';
+    if (st == null) return '드론 상태를 기다리는 중';
+    if (!st.connected) return '드론이 연결되어 있지 않습니다';
+    if (config.tagPhoto == null) return '서버가 사진 위치를 보내지 않았습니다';
+    if (_photoChecking) return '명령 보내는 중…';
+    if (!st.canPhotoCheck) {
+      return st.mode == 'inspecting'
+          ? '이미 사진을 확인하는 중입니다 (멈추려면 정지)'
+          : '${modeKo(st.mode)}에는 누를 수 없습니다';
+    }
+    return null;
+  }
+
+  Future<void> _photoCheck(AppConfig config, DroneState st) async {
+    // 배터리 등은 출동과 같은 사전 검사 (서버도 다시 검사)
+    final notReady = checkDispatchReady(
+      config: config,
+      serverOnline: _c.online,
+      droneConnected: st.connected,
+      batteryPct: st.batteryPct,
+    );
+    if (notReady != null) {
+      _snack('사진 확인을 할 수 없습니다: $notReady', Colors.red.shade700);
+      return;
+    }
+    setState(() => _photoChecking = true);
+    final r = await _c.photoCheck();
+    if (!mounted) return;
+    setState(() => _photoChecking = false);
+    if (!r.ok && (r.error == 'BAD_REQUEST' || r.error == 'BUSY') && (r.message ?? '').isNotEmpty) {
+      // 서버 문장이 더 구체적이다 (예: "설정에서 mode 4를 고르세요")
+      _snack('사진 확인 실패: ${r.message}', Colors.red.shade800);
+    } else {
+      _showResult('사진 확인', r);
+    }
+  }
+
+  Widget _emergencyButton() {
+    return SizedBox(
+      height: 56,
+      child: OutlinedButton.icon(
+        key: const Key('btn-emergency'),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: Colors.red.shade800,
+          side: BorderSide(color: Colors.red.shade800, width: 2),
+        ),
+        onPressed: _confirmEmergency,
+        icon: const Icon(Icons.dangerous),
+        label: const Text('비상 정지'),
       ),
     );
   }
@@ -442,6 +524,9 @@ class _MapScreenState extends State<MapScreen> {
                     '누르면 그 슬롯으로 출동)',
                 'tag' => '마커를 끌거나 지도를 눌러 목표를 정하세요. '
                     '가는 길에 경보 태그(빨간 마름모)가 보이면 멈춰서 알립니다',
+                // v0.11 mode 4: 출동 중에는 사진을 찾지 않는다. 사진은 '사진 확인' 버튼으로만
+                'tag_photo' => '마커를 끌거나 지도를 눌러 목표를 정하세요. '
+                    '태그 옆 사진(검은 사각형)은 출동이 아니라 [사진 확인] 버튼으로 확인합니다',
                 // v0.9 검은 테두리 사진 방식: 가는 길에 사진을 보면 서버가 알아서 멈춘다
                 _ => '마커를 끌거나 지도를 눌러 사진 쪽으로 목표를 정하세요. '
                     '가는 길에 검은 테두리 사진이 보이면 멈춰서 사진을 찍습니다',

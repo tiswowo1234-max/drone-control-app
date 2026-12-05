@@ -106,7 +106,7 @@ def test_mode_over_ws_reaches_state_and_bridge(settings):
         assert {"type": "incident_mode", "mode": "border", "alert_tag_ids": [0, 4, 16, 19]} in msgs
         with client.websocket_connect("/ws") as ws:
             cfg = json.loads(ws.receive_text())
-            assert cfg["incident_modes"] == ["border", "slot", "tag"]
+            assert cfg["incident_modes"] == ["border", "slot", "tag", "tag_photo"]
             assert cfg["alert_tags"][0] == {"id": 0, "x_cm": 20.8, "y_cm": 241.4}   # 조원 태그 지도 위치
             ws.send_text(json.dumps(cmd("m1", "set_incident_mode", mode="tag")))
             assert recv_until(ws, "ack")["ok"] is True

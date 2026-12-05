@@ -6,7 +6,7 @@ import 'server_address.dart';
 
 /// 설정 화면 (지도 화면 오른쪽 위 톱니바퀴):
 /// - 서버 주소
-/// - 사건 경보 모드 3가지 중 하나 고르기 (docs/api.md v0.10 15장)
+/// - 사건 경보 모드 중 하나 고르기 (docs/api.md v0.10 15장, v0.11 16장 mode 4)
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.client});
 
@@ -79,25 +79,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
       blocked = null;
     }
     final tagIds = [for (final t in config.alertTags) t.id];
+    final tagPhoto = config.tagPhoto;
 
     return [
       const Padding(
         padding: EdgeInsets.fromLTRB(16, 0, 16, 4),
-        child: Text('드론이 무엇을 보면 사건으로 알릴지 고릅니다. 세 가지 중 하나만 켜집니다.',
+        child: Text('드론이 무엇을 보면 사건으로 알릴지 고릅니다. 하나만 켜집니다.',
             style: TextStyle(color: Colors.black54)),
       ),
       for (final m in config.incidentModes)
-        ListTile(
-          key: Key('incident-mode-$m'),
-          enabled: blocked == null || m == current,
-          selected: m == current,
-          leading: Icon(m == current ? Icons.radio_button_checked : Icons.radio_button_unchecked),
-          title: Text(incidentModeTitle(m, tagIds),
-              style: const TextStyle(fontWeight: FontWeight.bold)),
-          subtitle: Text(incidentModeHelp(m)),
-          isThreeLine: true,
-          onTap: (blocked != null || m == current) ? null : () => _setMode(m),
-        ),
+        () {
+          // v0.11 mode 4: 서버가 사진 자리(config.tag_photo)를 안 보내면 고를 수 없다
+          final unavailable = m == 'tag_photo' && tagPhoto == null;
+          final canTap = blocked == null && m != current && !unavailable;
+          return ListTile(
+            key: Key('incident-mode-$m'),
+            enabled: canTap || m == current,
+            selected: m == current,
+            leading: Icon(m == current ? Icons.radio_button_checked : Icons.radio_button_unchecked),
+            title: Text(incidentModeTitle(m, tagIds),
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: Text(unavailable
+                ? '서버가 사진 위치를 보내지 않아 고를 수 없습니다 '
+                    '(기준 태그가 태그 지도에 없거나, 서버가 v0.11 이전)'
+                : incidentModeHelp(m, anchorTagId: tagPhoto?.anchorTagId)),
+            isThreeLine: true,
+            onTap: canTap ? () => _setMode(m) : null,
+          );
+        }(),
       if (blocked != null)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),

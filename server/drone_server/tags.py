@@ -51,6 +51,39 @@ def load_tags(s: Settings) -> list[Tag]:
         return []
 
 
+def tag_photo_geometry(s: Settings) -> dict | None:
+    """mode 4 사진 위치 (api.md 16.1). 태그 지도에 anchor 태그가 없으면 None.
+
+    사진(바깥 테두리)은 태그 인쇄물 윗변(태그 무늬 위쪽 = corners TL→TR 변)에 gap_cm 띄워, 긴 변이 태그에서 멀어지게 붙어 있다.
+    반환: {"anchor_tag_id", "center_cm": (x, y), "axis_deg", "corners_cm": [TL, TR, BR, BL]} — TL·TR = 태그에서 먼 쪽."""
+    p = tags_path(s)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        paper_m = float(data.get("paper_size_m", 0.05))
+        tag = next((t for t in data["tags"] if int(t["id"]) == s.tag_photo.anchor_tag_id), None)
+        if tag is None:
+            return None
+        cx, cy = (float(v) * 100.0 for v in tag["center_xy_m"])
+        tl, tr, br, bl = ([float(v) * 100.0 for v in c] for c in tag["corners_xy_m"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+        log.warning("태그 옆 사진 위치를 계산하지 못했습니다 (%s): %s", p, e)
+        return None
+    ux, uy = (tl[0] + tr[0] - bl[0] - br[0]) / 2.0, (tl[1] + tr[1] - bl[1] - br[1]) / 2.0
+    n = math.hypot(ux, uy)
+    if n < 1e-6:
+        return None
+    ux, uy = ux / n, uy / n
+    rx, ry = uy, -ux                          # 위쪽을 보고 섰을 때 오른쪽 (시계 90°)
+    short, long = s.inspect.outer_cm
+    d = paper_m * 100.0 / 2.0 + s.tag_photo.gap_cm + long / 2.0
+    px, py = cx + ux * d, cy + uy * d
+    hl, hs = long / 2.0, short / 2.0
+    corners = [(px + ux * hl - rx * hs, py + uy * hl - ry * hs), (px + ux * hl + rx * hs, py + uy * hl + ry * hs),
+               (px - ux * hl + rx * hs, py - uy * hl + ry * hs), (px - ux * hl - rx * hs, py - uy * hl - ry * hs)]
+    return {"anchor_tag_id": s.tag_photo.anchor_tag_id, "center_cm": (px, py),
+            "axis_deg": math.degrees(math.atan2(ux, uy)) % 360.0, "corners_cm": corners}
+
+
 def nearest_tag(tags: list[Tag], x_cm: float, y_cm: float) -> tuple[Tag, float] | None:
     """(가장 가까운 태그, 거리 cm). 태그가 없으면 None."""
     if not tags:

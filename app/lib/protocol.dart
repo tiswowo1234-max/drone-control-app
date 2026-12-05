@@ -67,7 +67,7 @@ class DroneState {
   /// 차(UGV) 상태 (v0.8 13장). 서버에 차 기능이 없으면 null.
   final CarStatus? car;
 
-  /// (v0.10 15장) 서버의 지금 사건 경보 모드 (`border` / `slot` / `tag`). 이전 서버면 null.
+  /// (v0.10 15장) 서버의 지금 사건 경보 모드 (`border` / `slot` / `tag` / v0.11 `tag_photo`). 이전 서버면 null.
   final String? incidentMode;
 
   /// 위치 추적 모드를 바꿀 수 있는 드론 상태인지 (docs/api.md 11장: 착지·호버링일 때만)
@@ -77,6 +77,11 @@ class DroneState {
   /// 착지·호버링·비상정지 후 바닥에서만. 아니면 서버가 BUSY)
   bool get canSwitchIncidentMode =>
       mode == 'idle' || mode == 'hovering' || (mode == 'emergency' && !flying);
+
+  /// '사진 확인'(`photo_check`, v0.11 16.2)을 서버가 받아 줄 드론 상태인지.
+  /// 이륙·착륙·비상정지 중이면 서버가 BUSY, 사진 확인 중이면 무시한다. 드론이 연결돼 있어야 한다.
+  bool get canPhotoCheck =>
+      connected && !const {'inspecting', 'taking_off', 'landing', 'emergency'}.contains(mode);
 
   factory DroneState.fromJson(Map<String, dynamic> j) {
     final t = j['target'];
@@ -292,6 +297,7 @@ class Incident {
     this.detectionError,
     this.captureId,
     this.tagId,
+    this.cropSource,
   });
 
   final String id;
@@ -315,7 +321,7 @@ class Incident {
   /// 찍은 카메라 모드 (`esp32` / `tt_down`)
   final String? mode;
 
-  /// `slot` / `photo_finder` / `border`(v0.9 검은 테두리 사진)
+  /// `slot` / `photo_finder` / `border`(v0.9 검은 테두리 사진) / `tag`(v0.10) / `tag_photo`(v0.11 태그 옆 고정 사진)
   final String? method;
   final Detection? detection;
 
@@ -330,6 +336,9 @@ class Incident {
 
   /// (v0.10) mode 3 경보 태그 번호 (`method == 'tag'`), 아니면 null
   final int? tagId;
+
+  /// (v0.11 16.3) 사진을 잘라낸 기준: `border`(검은 테두리) / `tag`(태그 기준, 테두리 못 찾음) / null(모름·다른 방식)
+  final String? cropSource;
 
   /// mode 3 경보 태그 사건인지 (AI 판별 없음)
   bool get isTagAlert => method == 'tag';
@@ -349,6 +358,9 @@ class Incident {
 
   /// 사람이 읽는 장소 (예: "S4 · slot S4, unnamed building", 경보 태그면 "경보 태그 4번")
   String get placeText {
+    if (method == 'tag_photo' && slot == null && (place == null || place!.isEmpty)) {
+      return '태그 옆 사진';
+    }
     if (isTagAlert) {
       final t = tagId == null ? '경보 태그' : '경보 태그 $tagId번';
       return (place != null && place!.isNotEmpty && place != t) ? '$t · $place' : t;
@@ -398,6 +410,7 @@ class Incident {
       detectionError: s('detection_error'),
       captureId: s('capture_id'),
       tagId: v['tag_id'] is num ? (v['tag_id'] as num).toInt() : null,
+      cropSource: s('crop_source'),
     );
   }
 }
@@ -644,8 +657,17 @@ String incidentMethodKo(String? m) => switch (m) {
       'photo_finder' => '사진 찾기',
       'border' => '검은 테두리 사진',
       'tag' => '경보 태그',
+      'tag_photo' => '태그 옆 고정 사진',
       null => '-',
       _ => m,
+    };
+
+/// (v0.11 16.3) 사진을 잘라낸 기준 → 한국어
+String cropSourceKo(String? c) => switch (c) {
+      'border' => '검은 테두리',
+      'tag' => '태그 기준 (테두리 못 찾음)',
+      null => '모름',
+      _ => c,
     };
 
 /// 사건 경보 모드 → 설정 화면 이름 (docs/api.md v0.10 15장).
@@ -654,14 +676,18 @@ String incidentModeTitle(String m, [List<int> tagIds = const []]) => switch (m) 
       'border' => 'mode 1 · 검은 테두리 사진 (AI 판별)',
       'slot' => 'mode 2 · S1~S4 슬롯',
       'tag' => tagIds.isEmpty ? 'mode 3 · 경보 태그' : 'mode 3 · 경보 태그 (${tagIds.join('·')}번)',
+      'tag_photo' => 'mode 4 · 태그 옆 고정 사진 (AI 판별)',
       _ => m,
     };
 
-/// 사건 경보 모드 → 한 줄 설명
-String incidentModeHelp(String m) => switch (m) {
+/// 사건 경보 모드 → 한 줄 설명.
+/// [anchorTagId]: mode 4 사진을 붙인 태그 번호 (`config.tag_photo.anchor_tag_id`). 모르면 null.
+String incidentModeHelp(String m, {int? anchorTagId}) => switch (m) {
       'border' => '출동하다 검은 테두리 사진을 보면 멈춰서 사진 위에 맞춰 찍고, AI(LLM)가 이상 여부를 판별합니다',
       'slot' => '지도의 보라색 S1~S4를 눌러 출동하면, 슬롯 위에서 떠 있을 때 슬롯 사진을 잘라 알립니다 (AI 판별 없음)',
       'tag' => '지도의 빨간 마름모 태그가 드론 카메라에 보이면 그 자리에서 멈춰 떠 있고 알립니다 (AI 판별 없음)',
+      'tag_photo' => '${anchorTagId == null ? '기준 태그' : '$anchorTagId번 태그'} 옆 사진을 지도 화면의 '
+          '[사진 확인] 버튼으로 확인합니다: 사진 위로 날아가 맞춰 찍고 AI(LLM)가 판별합니다',
       _ => '서버가 알려 준 모드입니다',
     };
 
@@ -670,6 +696,7 @@ String incidentModeShort(String? m) => switch (m) {
       'border' => 'mode 1 테두리 사진',
       'slot' => 'mode 2 슬롯',
       'tag' => 'mode 3 경보 태그',
+      'tag_photo' => 'mode 4 태그 옆 사진',
       null => '-',
       _ => m,
     };

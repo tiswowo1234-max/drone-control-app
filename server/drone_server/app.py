@@ -34,7 +34,7 @@ from .controller import Controller, PhotoRel, make_ack, make_event
 from .detector import DetectError, detection_summary, make_detector
 from .incidents import IncidentError, IncidentStore
 from .settings import INCIDENT_MODES, VISION_MODES, Settings
-from .tags import load_tags
+from .tags import load_tags, tag_photo_geometry
 from .vision_link import VisionLink
 
 log = logging.getLogger("drone_server.app")
@@ -52,6 +52,17 @@ def alert_tags_json(s: Settings) -> list[dict]:
         t = pos.get(i)
         out.append({"id": i, "x_cm": round(t.x_cm, 1) if t else None, "y_cm": round(t.y_cm, 1) if t else None})
     return out
+
+
+def tag_photo_json(s: Settings) -> dict | None:
+    """config.tag_photo (v0.11, api.md 16.1): mode 4 사진 자리. 태그 지도에 anchor 태그가 없으면 None."""
+    g = tag_photo_geometry(s)
+    if g is None:
+        return None
+    return {"anchor_tag_id": g["anchor_tag_id"],
+            "center_cm": {"x_cm": round(g["center_cm"][0], 1), "y_cm": round(g["center_cm"][1], 1)},
+            "axis_deg": round(g["axis_deg"], 1),
+            "corners_cm": [[round(x, 1), round(y, 1)] for x, y in g["corners_cm"]]}
 
 
 def make_config_message(s: Settings, backend_name: str, car: CarController | None = None) -> dict:
@@ -77,6 +88,7 @@ def make_config_message(s: Settings, backend_name: str, car: CarController | Non
         "photo_slots": [p.to_json() for p in s.photo_slots],
         "incident_modes": list(INCIDENT_MODES),
         "alert_tags": alert_tags_json(s),
+        "tag_photo": tag_photo_json(s),
         "car": car.config_json() if car is not None else None,   # (v0.8) 차 제어. 없으면 null
     }
 
@@ -147,6 +159,7 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
     link = VisionLink(settings, backend, emit=hub.broadcast)
     ctrl = Controller(settings, backend, emit=hub.broadcast, vision_link=link)
     car = CarController(settings, car_link, emit=hub.broadcast) if car_link is not None else None
+    ctrl.car = car   # 시연 시퀀스(cmd demo_start)가 차 경로를 보낸다
     incidents = IncidentStore(settings)
     detector = make_detector(settings.incident)   # (v0.9) AI 판별. detect = false면 None
     config_msg = make_config_message(settings, backend.name, car)
@@ -332,6 +345,8 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             ctrl.alerted_tags[tag_id] = inc.id
         if tag_id is not None:
             where = f"경보 태그 {tag_id}번"
+        elif inc.data["method"] == "tag_photo":
+            where = f"{settings.tag_photo.anchor_tag_id}번 태그 옆 사진" + (" (태그 기준으로 자름)" if inc.data["crop_source"] == "tag" else "")
         elif inc.data["place"]:
             where = inc.data["place"]
         elif inc.slot:
@@ -340,8 +355,8 @@ def create_app(settings: Settings, backend: DroneBackend, car_link: CarLink | No
             where = f"지도 ({inc.pos_cm[0]:.0f}, {inc.pos_cm[1]:.0f}) cm"
         else:
             where = "위치 미상"
-        # LLM 판별은 mode 1(검은 테두리 사진)만 (2026-11-30 사용자 결정)
-        if detector is not None and inc.data["detection"] is None and inc.data["method"] == "border":
+        # LLM 판별은 mode 1(검은 테두리 사진)·mode 4(태그 옆 고정 사진)만 (2026-11-30·12-02 사용자 결정)
+        if detector is not None and inc.data["detection"] is None and inc.data["method"] in ("border", "tag_photo"):
             incidents.set_detection(inc.id, "pending")
 
         async def announce() -> None:

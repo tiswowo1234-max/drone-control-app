@@ -4,6 +4,9 @@
 - esp32  : 컬러 esp32_width×esp32_height (sim_camera.render와 같은 원근 변환, 컬러용 가벼운 열화)
 지도 그림: 조원 data/maps/map_with_photos(_gray).png (AprilTag + 슬롯 사진). 사진 없는 판은 --synthetic-map tags.
 (v0.9) [[demo_photos]]: 검은 테두리 사진(바깥 17×23cm)을 지도 그림에 직접 그려 넣는다 → 흑백·컬러, 원근·열화가 실물처럼 같이 적용된다.
+(v0.11) 시험용 화면 열화 tone=(검정, 흰색): 0→검정, 255→흰색 값으로 펴서 자동 노출·반사로 검정이 회색이 된 화면을 흉내 낸다
+        (--synthetic-tone 110 245 → 인쇄 검정 30이 약 123, 흰 종이 235가 약 239). 밝기 보정(명세 16.4) 시험용.
+        print_black: 인쇄 검정 밝기 (시험에서 테두리를 지우려면 바닥과 같은 밝기로).
 """
 from __future__ import annotations
 
@@ -75,7 +78,8 @@ def _coverage(quad_px: np.ndarray, w: int, h: int, ss: int = 4) -> np.ndarray:
     return cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
 
 
-def paint_photos(img: np.ndarray, size_m: float, px_per_m: float, photos, inspect) -> np.ndarray:
+def paint_photos(img: np.ndarray, size_m: float, px_per_m: float, photos, inspect,
+                 print_black: float = PRINT_BLACK) -> np.ndarray:
     """지도 그림(원본 해상도, 흑백 또는 컬러)에 검은 테두리 사진을 그려 넣는다 (바닥에 평평하게 놓인 인쇄물)."""
     from image_io import read_image
     color = img.ndim == 3
@@ -117,7 +121,7 @@ def paint_photos(img: np.ndarray, size_m: float, px_per_m: float, photos, inspec
         if color:
             a_out, a_in = a_out[..., None], a_in[..., None]
         f = img[y0:y1, x0:x1].astype(np.float32)
-        f = f * (1 - a_out) + PRINT_BLACK * a_out
+        f = f * (1 - a_out) + print_black * a_out
         f = f * (1 - a_in) + warped * a_in
         img[y0:y1, x0:x1] = np.clip(f + 0.5, 0, 255).astype(np.uint8)
     return img
@@ -125,14 +129,17 @@ def paint_photos(img: np.ndarray, size_m: float, px_per_m: float, photos, inspec
 
 class MapScene:
     """지도 그림 피라미드 (흑백·컬러를 처음 쓸 때 한 번씩 읽는다).
-    photos: [[demo_photos]] (config.DemoPhoto 목록), inspect: [inspect] 크기 — 둘 다 주면 지도에 검은 테두리 사진을 그린다."""
+    photos: [[demo_photos]] (config.DemoPhoto 목록), inspect: [inspect] 크기 — 둘 다 주면 지도에 검은 테두리 사진을 그린다.
+    print_black: 인쇄 검정 밝기 (시험용)."""
 
-    def __init__(self, size_m: float, kind: str = "photos", extra: bool = False, photos=(), inspect=None):
+    def __init__(self, size_m: float, kind: str = "photos", extra: bool = False, photos=(), inspect=None,
+                 print_black: float = PRINT_BLACK):
         if kind not in ("photos", "tags"):
             raise ValueError("synthetic map은 photos 또는 tags")
         self.size_m, self.kind, self.extra = size_m, kind, extra  # extra: 슬롯 보드 태그가 그려진 그림
         self.photos = tuple(photos) if inspect is not None else ()
         self.inspect = inspect
+        self.print_black = float(print_black)
         self._levels: dict[bool, list[np.ndarray]] = {}
         self._lock = threading.Lock()
 
@@ -145,7 +152,8 @@ class MapScene:
                 if img is None:
                     raise FileNotFoundError(path)
                 if self.photos:
-                    img = paint_photos(img.copy(), self.size_m, img.shape[1] / self.size_m, self.photos, self.inspect)
+                    img = paint_photos(img.copy(), self.size_m, img.shape[1] / self.size_m, self.photos, self.inspect,
+                                       self.print_black)
                 levels = [img]
                 while min(levels[-1].shape[:2]) > 600:
                     levels.append(cv2.resize(levels[-1], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
@@ -153,10 +161,19 @@ class MapScene:
             return self._levels[color]
 
 
+def apply_tone(img: np.ndarray, tone: tuple[float, float] | None) -> np.ndarray:
+    """(v0.11) 화면 밝기 범위를 (검정, 흰색)으로 줄인다: 0 → tone[0], 255 → tone[1] (자동 노출·반사로 검정이 뜬 화면 흉내)."""
+    if not tone:
+        return img
+    lo, hi = tone
+    return np.clip(lo + img.astype(np.float32) * ((hi - lo) / 255.0) + 0.5, 0, 255).astype(np.uint8)
+
+
 class SyntheticCamera:
     def __init__(self, scene: MapScene, width: int, height: int, hfov_deg: float, color: bool,
-                 seed: int | None = None, degrade: bool = True):
+                 seed: int | None = None, degrade: bool = True, tone: tuple[float, float] | None = None):
         self.scene, self.width, self.height, self.color = scene, width, height, color
+        self.tone = tuple(map(float, tone)) if tone else None   # (v0.11) (검정, 흰색) 화면 밝기 범위 — 노출 흉내
         self.K = pinhole_K(width, height, hfov_deg)
         self.hfov_deg = hfov_deg
         self.rng = np.random.default_rng(seed)
@@ -173,8 +190,10 @@ class SyntheticCamera:
             levels = self.scene.levels(False)
             sc = sim_camera.Scene(levels, self.scene.size_m, None, [])
             cam = CameraModel(self.K, np.zeros(5), self.width, self.height, "synthetic", self.hfov_deg)
-            return sim_camera.render(sc, cam, R, t, self.rng, sim_camera.Degrade() if self.degrade else None)
-        return self._render_color(R, t)
+            img = sim_camera.render(sc, cam, R, t, self.rng, sim_camera.Degrade() if self.degrade else None)
+        else:
+            img = self._render_color(R, t)
+        return apply_tone(img, self.tone)
 
     def _render_color(self, R, t) -> np.ndarray:
         # sim_camera.render와 같은 원근 변환 (컬러 3채널)

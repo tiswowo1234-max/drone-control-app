@@ -60,9 +60,10 @@ void main() {
 
     test('config: 이전 서버면 모드 목록 기본값, 경보 태그 없음; 잘못된 태그는 버린다', () {
       final old = AppConfig.fromJson(configV07());
-      expect(old.incidentModes, ['border', 'slot', 'tag']);
+      // (v0.11) 기본 목록에 mode 4 `tag_photo`가 더해졌다
+      expect(old.incidentModes, ['border', 'slot', 'tag', 'tag_photo']);
       expect(old.alertTags, isEmpty);
-      expect(AppConfig.fallback.incidentModes, ['border', 'slot', 'tag']);
+      expect(AppConfig.fallback.incidentModes, ['border', 'slot', 'tag', 'tag_photo']);
       final bad = AppConfig.fromJson({
         ...configV010(),
         'incident_modes': <Object>[],
@@ -72,7 +73,7 @@ void main() {
           {'id': 7},
         ],
       });
-      expect(bad.incidentModes, ['border', 'slot', 'tag']);
+      expect(bad.incidentModes, ['border', 'slot', 'tag', 'tag_photo']);
       expect(bad.alertTags.single.id, 7);
     });
 
