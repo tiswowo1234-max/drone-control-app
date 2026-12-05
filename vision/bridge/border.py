@@ -3,12 +3,15 @@
 
 찾는 방법 (한 장마다)
 1. 어두운 픽셀 이진화 두 가지: 고정 밝기(≤ max_border_gray)와 주변 평균보다 어두운 곳(적응형) → 윤곽선(구멍 포함)
+   (v0.11) [inspect] clahe면 국소 대비 보정(CLAHE)한 화면에서도 같은 두 가지로 후보를 더 찾는다 (밝기 검사는 원본으로)
 2. 윤곽선을 사각형 4꼭짓점으로 근사 → 변마다 직선 맞춤으로 꼭짓점을 다듬음.
    바깥 윤곽 = 바깥 17×23 (화면 가장자리에 닿은 것은 버림), 구멍 윤곽 = 안쪽 13×19 (사진 안 어두운 부분이 테두리에 붙으면 안 됨)
    → 두 가지를 모두 후보로 써서 한쪽이 망가져도 찾는다. 안쪽만 보여도(바깥이 화면에 잘림) 위치는 잰다(full_view = false).
 3. 검사: ① 모양 — 가로세로 비율(23/17)이 ±size_tol/2 안, 네 각이 직각 ±MAX_ANGLE_ERR_DEG (AprilTag 1:1, 건물 윤곽 제외)
    ② 크기 — 높이 기준(TT 거리 센서 또는 그 장에서 측정한 드론 높이)이 있으면 크기를 아는 사각형으로 계산한 높이와 ±size_tol
-   ③ 밝기 — 테두리 띠 중앙값 ≤ max_border_gray, 바깥 띠 − 테두리 띠 ≥ min_contrast, 안쪽이 전부 검지는 않음
+   ③ 밝기 (v0.11, 명세 16.4) — 테두리 띠 중앙값 ≤ max(max_border_gray, 바깥 띠 × border_ratio_max),
+      바깥 띠 − 테두리 띠 ≥ min(min_contrast, 바깥 띠 × min_contrast_ratio), 안쪽이 전부 검지는 않음.
+      비율이 0이면 예전 절대값 기준. 자동 노출·반사로 검정이 회색(120)으로 찍혀도 바깥(220)과 비교해 통과한다.
 4. 자세: 크기를 아는 사각형의 solvePnP(IPPE) → 카메라~사진 면 높이, 화면 평면 (오른쪽, 위쪽) 위치, 긴 변 방향.
 
 좌표·방향 약속 (bridge/ugv.py와 같음)
@@ -39,6 +42,16 @@ SAME_PHOTO_M = 0.05        # 후보 중심이 이 거리 안이면 같은 사진
 SUPPORT_TOL_PX = 1.5       # 윤곽 점이 다듬은 사각형 테두리에서 이 거리 안이면 '사각형을 지지'
 MIN_SUPPORT = 0.5          # 지지율 하한 (테두리에 물체가 붙거나 사진 속 어두운 그림이 파고들면 낮아짐)
 MIN_LIGHT_INNER_FRAC = 0.15  # 안쪽(사진) 중 테두리보다 min_contrast 넘게 밝은 픽셀 비율 하한 (통째로 검은 사각형 제외)
+CLAHE_TILE = 4   # (v0.11) CLAHE 격자 (320x240 화면에서 격자 하나 80x60px — 사진 한 장 크기 정도). 세기는 [inspect] clahe_clip
+# 탈락 단계 (뒤일수록 사진에 가까움). 모양·크기를 통과하고 밝기에서 떨어진 후보 = '그럴듯한 크기' → [사진 후보] 로그
+STAGE_SHAPE, STAGE_SIZE, STAGE_BRIGHT = 0, 1, 2
+
+
+def brightness_limits(cfg: InspectConfig, outside_gray: float) -> tuple[float, float]:
+    """(테두리 밝기 상한, 최소 대비) — 명세 16.4. 비율이 0이면 절대값 그대로."""
+    gray_max = max(cfg.max_border_gray, outside_gray * cfg.border_ratio_max)
+    contrast = cfg.min_contrast if cfg.min_contrast_ratio <= 0 else min(cfg.min_contrast, outside_gray * cfg.min_contrast_ratio)
+    return gray_max, contrast
 
 
 def wrap90(deg: float) -> float:
@@ -52,6 +65,8 @@ class BorderResult:
     seen: bool
     t: float                                   # 화면 시각 (time.monotonic 기준)
     status: str = ""                           # 못 찾았을 때 이유 (가장 그럴듯한 후보의 탈락 이유)
+    plausible: bool = False                    # 못 찾았을 때: 모양·크기는 맞는데 밝기 검사에서 떨어진 후보가 있었는지
+    n_candidates: int = 0                      # 이 장의 사각형 후보 수 (이진화 여러 가지 × 바깥·안쪽, 중복 포함)
     corners: np.ndarray | None = None          # (4,2) 바깥 테두리 꼭짓점 px (위치 계산 화면 기준, 회전 전). 사진 좌표 TL,TR,BR,BL 순
     inner_corners: np.ndarray | None = None    # (4,2) 안쪽 사진 꼭짓점 px
     H: np.ndarray | None = None                # 사진 좌표(m, 중심 원점) → 화면 px 호모그래피
@@ -66,8 +81,8 @@ class BorderResult:
     x_m: float | None = None                   # 사진 중심 지도 위치 (그 장에서 드론 위치를 측정했을 때만)
     y_m: float | None = None
     short_px: float = 0.0                      # 화면 속 바깥 짧은 변 (px)
-    border_gray: float = 0.0
-    outside_gray: float = 0.0
+    border_gray: float = 0.0                   # 테두리 띠 밝기 중앙값 (못 찾았으면 이유가 된 후보의 값, 못 쟀으면 0)
+    outside_gray: float = 0.0                  # 바깥 띠 밝기 중앙값
     ref_height_m: float | None = None          # 크기 검사에 쓴 높이 기준
     tilt_deg: float = 0.0
     stats: dict = field(default_factory=dict)
@@ -172,13 +187,28 @@ def _approx_quad(c: np.ndarray):
     return None
 
 
+_clahe = None
+_clahe_clip = None
+
+
+def equalize(gray: np.ndarray, clip: float = 3.0) -> np.ndarray:
+    """국소 대비 보정 (CLAHE) — 자동 노출로 회색이 된 검정·밝게 뜬 화면에서 테두리를 도드라지게."""
+    global _clahe, _clahe_clip
+    if _clahe is None or _clahe_clip != clip:
+        _clahe, _clahe_clip = cv2.createCLAHE(clipLimit=clip, tileGridSize=(CLAHE_TILE, CLAHE_TILE)), clip
+    return _clahe.apply(gray)
+
+
 def quad_candidates(gray: np.ndarray, cfg: InspectConfig):
-    """어두운 영역의 바깥 윤곽·구멍 윤곽 중 사각형 → [(꼭짓점 (4,2), "outer"/"inner", 윤곽 넓이, 지지율)]."""
+    """어두운 영역의 바깥 윤곽·구멍 윤곽 중 사각형 → [(꼭짓점 (4,2), "outer"/"inner", 윤곽 넓이, 지지율)].
+    clahe면 CLAHE 화면에서도 같은 이진화로 찾는다 (같은 사진이 여러 번 나와도 measure가 하나로 묶는다)."""
     h, w = gray.shape
-    binaries = [(gray <= cfg.max_border_gray).astype(np.uint8) * 255]
     block = max(15, int(round(min(w, h) / 6)) | 1)
-    binaries.append(cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV,
-                                          block, max(5.0, cfg.min_contrast / 2)))
+    binaries = []
+    for g in ([gray, equalize(gray, cfg.clahe_clip)] if cfg.clahe else [gray]):
+        binaries.append((g <= cfg.max_border_gray).astype(np.uint8) * 255)
+        binaries.append(cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV,
+                                              block, max(5.0, cfg.min_contrast / 2)))
     out = []
     for b in binaries:
         contours, hier = cv2.findContours(b, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
@@ -240,7 +270,13 @@ class BorderDetector:
         return border, outside, inner
 
     def _check(self, gray, q_px, kind, K, dist, mount_yaw_deg, ref_h, ref_tol):
-        """후보 하나 검사 → (BorderResult 또는 None, 탈락 이유)."""
+        """후보 하나 검사 → (BorderResult 또는 None, 탈락 이유, 정보 {"stage", "border_gray", "outside_gray", "short_px"}).
+        stage: 떨어진 단계 (STAGE_SHAPE 모양·자세 / STAGE_SIZE 크기 / STAGE_BRIGHT 밝기·대비·안쪽)."""
+        info = {"stage": STAGE_SHAPE}
+        res, why = self._check_inner(gray, q_px, kind, K, dist, mount_yaw_deg, ref_h, ref_tol, info)
+        return res, why, info
+
+    def _check_inner(self, gray, q_px, kind, K, dist, mount_yaw_deg, ref_h, ref_tol, info):
         cfg = self.cfg
         h, w = gray.shape
         q = np.asarray(q_px, np.float64)
@@ -288,6 +324,7 @@ class BorderDetector:
         if tilt > MAX_TILT_DEG:
             return None, f"기울기 {tilt:.0f}°"
         height = abs(float(R[:, 2] @ tv))    # 카메라 → 사진 면 수직 거리
+        info["stage"] = STAGE_SIZE
         if not MIN_HEIGHT_M <= height <= MAX_HEIGHT_M:
             return None, f"높이 {height * 100:.0f}cm (범위 밖)"
         if ref_h is not None and ref_h > 0:
@@ -303,18 +340,25 @@ class BorderDetector:
         H_outer = cv2.getPerspectiveTransform(self._rect(A, B).astype(np.float32), outer.astype(np.float32))
         border_m, outside_m, inner_m = self._band_masks(H_outer, gray.shape)
         nb, no = int(border_m.sum()), int(outside_m.sum())
+        info["stage"] = STAGE_BRIGHT
+        info["short_px"] = float(np.mean([np.linalg.norm(outer[1] - outer[0]), np.linalg.norm(outer[3] - outer[2])]))
         if nb < 20:
             return None, "테두리 띠가 너무 얇음"
         bg = float(np.median(gray[border_m]))
-        if bg > cfg.max_border_gray:
-            return None, f"테두리 밝기 {bg:.0f} > {cfg.max_border_gray:.0f}"
+        info["border_gray"] = bg
         og = float(np.median(gray[outside_m])) if no >= 20 else None
         if og is None:
+            if bg > cfg.max_border_gray:   # 바깥을 모르면 절대값 기준
+                return None, f"테두리 밝기 {bg:.0f} > {cfg.max_border_gray:.0f} (바깥 띠가 화면 밖)"
             return None, "바깥 띠가 화면 밖"
-        if og - bg < cfg.min_contrast:
-            return None, f"대비 {og - bg:.0f} < {cfg.min_contrast:.0f}"
+        info["outside_gray"] = og
+        gray_max, need = brightness_limits(cfg, og)
+        if bg > gray_max:
+            return None, f"테두리 밝기 {bg:.0f} > {gray_max:.0f}"
+        if og - bg < need:
+            return None, f"대비 {og - bg:.0f} < {need:.0f}"
         if inner_m.any():
-            light = float(np.mean(gray[inner_m] > bg + cfg.min_contrast))
+            light = float(np.mean(gray[inner_m] > bg + need))
             if light < MIN_LIGHT_INNER_FRAC:
                 return None, "안쪽도 검음 (사진 아님)"
         m = cfg.edge_margin_px
@@ -338,16 +382,26 @@ class BorderDetector:
         (높이 기준이 없으면 비율이 비슷한 더 작은 검은 테두리 인쇄물을 구별할 수 없다 — 합성 지도의 옛 슬롯 사진이 그랬다.)"""
         tol = self.cfg.size_tol if ref_tol is None else ref_tol
         gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        found, reason, reason_area = [], "", -1.0
-        for q, kind, area, support in quad_candidates(gray, self.cfg):
-            r, why = self._check(gray, q, kind, K, dist, mount_yaw_deg, ref_height_m, tol)
+        found, best = [], None   # best = 못 찾았을 때 이유로 쓸 후보: (그럴듯한가, 넓이, 이유, 정보)
+        cands = quad_candidates(gray, self.cfg)
+        for q, kind, area, support in cands:
+            r, why, info = self._check(gray, q, kind, K, dist, mount_yaw_deg, ref_height_m, tol)
             if r is not None:
                 r.stats["support"] = support
                 found.append(r)
-            elif area > reason_area:
-                reason, reason_area = why, area
+                continue
+            key = (info["stage"] >= STAGE_BRIGHT, area)
+            if best is None or key > best[:2]:
+                best = (*key, why, info)
         if not found:
-            return BorderResult(False, t, reason)
+            # 이유: 모양·크기가 맞는(밝기에서 떨어진) 후보 중 가장 큰 것, 없으면 가장 큰 후보 (실물 조정용, 명세 16.4)
+            res = BorderResult(False, t, best[2] if best else "", n_candidates=len(cands))
+            if best is not None:
+                res.plausible = best[0]
+                res.border_gray = best[3].get("border_gray", 0.0)
+                res.outside_gray = best[3].get("outside_gray", 0.0)
+                res.short_px = best[3].get("short_px", 0.0)
+            return res
         # 같은 사진이 여러 번(이진화 두 가지 × 바깥·안쪽) 나온다 → 사진마다(중심 5cm 안) 지지율이 가장 높은 것
         # (같으면 바깥 윤곽), 사진이 여럿이면 드론 바로 아래에 가까운 것
         found.sort(key=lambda r: (-round(r.stats["support"], 2), r.source != "outer"))
@@ -357,6 +411,7 @@ class BorderDetector:
                 reps.append(r)
         res = min(reps, key=lambda r: math.hypot(r.forward_m, r.right_m))
         res.t = t
+        res.n_candidates = len(cands)
         if (drone is not None and getattr(drone, "ok", False) and getattr(drone, "measured", False)
                 and drone.x_m is not None and drone.yaw_deg is not None):
             dx, dy = image_to_map(res.stats["right_img_m"], res.stats["up_img_m"], drone.yaw_deg)
@@ -367,23 +422,28 @@ class BorderDetector:
 
 # ---------------------------------------------------------------- 자르기
 
-def plus_y_is_up(res: BorderResult) -> bool:
+def plus_y_is_up(res: BorderResult, up_map_deg: float | None = None) -> bool:
     """자른 사진의 위쪽 규칙 (명세 14.3): 그 장에서 드론 지도 방향을 알면 지도 위쪽(+y)에 가까운 끝,
-    모르면 드론 앞쪽에 가까운 끝."""
+    모르면 드론 앞쪽에 가까운 끝.
+    (v0.11) up_map_deg: mode 4처럼 사진 위쪽의 지도 방향을 알 때(태그에서 먼 쪽, expected.axis_deg) — 드론 지도 방향을
+    알면 그 방향에 가까운 끝이 위 (태그 기준으로 자른 사진과 같은 방향)."""
     if res.axis_map_deg is not None:
-        return math.cos(math.radians(res.axis_map_deg)) >= 0
+        ref = 0.0 if up_map_deg is None else up_map_deg
+        return math.cos(math.radians(res.axis_map_deg - ref)) >= 0
     return math.cos(math.radians(res.axis_body_deg or 0.0)) >= 0
 
 
-def rectify(image: np.ndarray, res: BorderResult, cfg: InspectConfig, width_px: int) -> np.ndarray:
-    """안쪽 13×19cm(crop_include_border면 바깥 17×23)를 세로로 긴 사진(폭 width_px)으로 편다."""
+def rectify(image: np.ndarray, res: BorderResult, cfg: InspectConfig, width_px: int,
+            up_map_deg: float | None = None) -> np.ndarray:
+    """안쪽 13×19cm(crop_include_border면 바깥 17×23)를 세로로 긴 사진(폭 width_px)으로 편다.
+    위쪽 = plus_y_is_up(res, up_map_deg)."""
     if cfg.crop_include_border:
         a, b = cfg.outer_short_m / 2, cfg.outer_long_m / 2
     else:
         a, b = cfg.inner_short_m / 2, cfg.inner_long_m / 2
     W = int(width_px)
     Hh = max(2, int(round(W * b / a)))
-    s = 1.0 if plus_y_is_up(res) else -1.0     # 아래쪽이 +y면 180° 돌림 (x도 같이 뒤집어 거울상이 되지 않게)
+    s = 1.0 if plus_y_is_up(res, up_map_deg) else -1.0     # 아래쪽이 +y면 180° 돌림 (x도 같이 뒤집어 거울상이 되지 않게)
     # 출력 px (u, v) → 사진 좌표 (m): x = s·(-a + (u+0.5)·2a/W), y = s·(b - (v+0.5)·2b/Hh)
     A = np.array([[s * 2 * a / W, 0, s * (-a + a / W)],
                   [0, -s * 2 * b / Hh, s * (b - b / Hh)],

@@ -58,14 +58,27 @@
 | 너무 엄격해 촬영을 안 함 | `[inspect] center_tol_cm`, `yaw_tol_deg`, `alt_tol_cm`, `settle_s`, `align_timeout_s` |
 | 촬영 높이 | `[inspect] fill_frac`, `min_alt_cm`(30) |
 | 회전 뒤 또 돎 | `[inspect] rotate_settle_s` |
+| 정렬 중 드론이 안 움직임 / 너무 흔들림 (12-02) | `[real] rc_min`(작은 rc를 이 크기로 키움, 10), `[inspect] hold_radius_cm`(이 안이면 수평 정지), `descend_radius_cm`(하강 시작 범위) |
 | 같은 사진에 또 멈춤 | `[inspect] revisit_cm`, `revisit_s` |
-| LLM | `[incident] detect`, `detect_backend`, `llm_model`, `llm_image_detail`, `llm_stop_at_usd` |
+| LLM | `[incident] detect`, `detect_backend`, `llm_model`, `llm_image_detail`, `llm_stop_at_usd`, `llm_risk_bias`(12-05, 위험 편향 — 시연용, false면 조원 원래 기준) |
 | mode 3 태그 | `[incident] alert_tag_ids`, `report_cooldown_s` |
 
 ## 6. 시험 결과 기록
 - 결정·실측은 `docs/decisions.md` 맨 위에 한 줄, 상태는 `CLAUDE.md` 인수인계·`docs/progress.md`.
 - 서버 로그 `server/logs/server-날짜.log`(`사진 발견`, `정렬 완료`, `회전`, `경보 태그`), 연결 프로그램 로그 `vision/logs/bridge-날짜.log`(`[사진]`, `[경보 태그]`). 둘 다 git에 올리지 않는다.
 - 코드를 고치면 테스트를 추가하고 세 묶음을 통과시킨다(지금 서버 254 · vision 101 · 앱 110, 명령은 dev-guide 7장). 커밋은 바꾼 파일만 `git add <경로>`.
+
+## 6-0. (2026-12-05) 하강 없이 비행 고도에서 촬영 — api.md 16.5
+- 12-05 실물에서 정밀 정렬이 ±10cm로 진동만 해서 **하강해서 찍기는 포기**(사용자 결정). 지금은 mode 1·4 모두: 멈춤 → 사진 쪽으로 가볍게 다가가기(6cm 안 한 번) → 테두리를 2초 안에 3번 같은 자리에서 보면 그 장을 바로 LLM으로.
+- 서버 로그 `사진 확인: 사진 중심 … cm 안 — 다가가기 끝`, vision 창 `[사진] 촬영 cap-N 보냄 (… 3/3번 확인)` 또는 `마감까지 테두리를 못 씀 → 태그 기준으로 자른 사진`.
+- 조정: 확실히 인식이 너무 안 되면 `[inspect] capture_stable_count`를 2로, 사진이 화면 가장자리에 걸리면 `nudge_tol_cm`을 줄인다. 예전 하강 방식으로 되돌리려면 `align_before_capture = true`.
+
+## 6-1. mode 4: 태그 옆 고정 사진 (2026-12-02 추가, api.md 16장)
+- 12-02 실물에서 mode 1 인식률이 낮아 추가. 같은 사진을 **6번 태그 인쇄물 윗변(태그 무늬 위쪽)에 맞닿게, 세로로** 붙인다 → 사진 중심 (153.1, 187.1) cm. 그림: `docs/images/tag6_photo_position.png`.
+- 앱 설정 mode 4 → 지도 아래 갈색 '사진 확인' 버튼 → 드론이 사진 위로 가서 정렬(테두리가 맞으면 테두리, 아니면 6번 태그 기준) → 30cm 촬영 → LLM → 50cm 호버링.
+- 테두리를 끝내 못 찾아도 태그로 계산한 자리를 잘라 보낸다(앱에 '태그 기준 (테두리 못 찾음)').
+- 밝기 보정: vision 창 `[사진 후보] 테두리 밝기 137 > 134 — 밝기 테두리 137 / 바깥 223` 같은 줄이 나오면, 테두리/바깥 비율(여기선 0.61)보다 조금 크게 `[inspect] border_ratio_max`를 올린다(예: 0.65). 너무 올리면 지도 무늬를 사진으로 잘못 잡는다.
+- 실물에서 볼 것: 30cm에서 6번 태그로 위치가 계속 재지는지(vision 상태 줄 `tracking`·태그 [6]), 회전 방향, 잘라낸 사진이 사진 안쪽과 맞는지.
 
 ## 7. 아직 모르는 것 (실물에서 확인)
 - 실제 TT 카메라(흑백 320×240, 렌즈 왜곡·반사·자동 노출)에서 테두리 감지·오검출, 부호.

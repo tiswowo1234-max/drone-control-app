@@ -315,10 +315,14 @@ class DroneClient extends ChangeNotifier {
   Future<CmdResult> setVisionMode(String mode) =>
       sendCommand('set_vision_mode', {'mode': mode});
 
-  /// 사건 경보 모드 전환 (docs/api.md v0.10 4.1·15장). `border` / `slot` / `tag`.
+  /// 사건 경보 모드 전환 (docs/api.md v0.10 4.1·15장). `border` / `slot` / `tag` / `tag_photo`(v0.11).
   /// 착지·호버링이 아니면 서버가 `BUSY`, 목록에 없는 값이면 `BAD_REQUEST`.
   Future<CmdResult> setIncidentMode(String mode) =>
       sendCommand('set_incident_mode', {'mode': mode});
+
+  /// (v0.11 16.2) mode 4 '사진 확인': 태그 옆 고정 사진으로 날아가 정렬·촬영·AI 판별.
+  /// 착지 상태면 서버가 이륙부터 한다. 모드가 `tag_photo`가 아니면 `BAD_REQUEST`, 이륙·착륙·비상정지 중 `BUSY`.
+  Future<CmdResult> photoCheck() => sendCommand('photo_check');
 
   /// 모터 즉시 정지(추락). 화면에서 확인 대화상자를 거친 뒤에만 부른다.
   Future<CmdResult> emergency() => sendCommand('emergency', {'confirm': true});
@@ -337,6 +341,9 @@ class DroneClient extends ChangeNotifier {
 
   /// 드론이 차 뒤를 따라 날기 시작 (호버링 중, 드론 카메라에 차 태그가 보일 때). 멈춤은 [stop].
   Future<CmdResult> followStart() => sendCommand('follow_start');
+
+  /// 차 따라가기 시연 시작 (docs/api.md v0.12 17장): 이륙 → 대로 위 대기 → 차 출발 → 차를 보면 따라가기
+  Future<CmdResult> demoStart() => sendCommand('demo_start');
 
   /// 차 정지 (경로 주행·조이스틱 모두 멈춤)
   Future<CmdResult> carStop() => sendCommand('car_stop');

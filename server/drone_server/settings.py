@@ -17,9 +17,9 @@ DEFAULT_SETTINGS_PATH = REPO_ROOT / "config" / "settings.toml"
 # 위치 추적 카메라 모드 (docs/api.md 11장): esp32 = XIAO ESP32 컬러, tt_down = TT 하단 카메라(흑백 320x240)
 VISION_MODES = ("esp32", "tt_down")
 # border = 검은 테두리 사진 확인(2026-11-30 기본, api.md 14장) / slot = S1~S4 슬롯 촬영(꺼 둠) / photo_finder = 조원 사진 찾기
-INCIDENT_METHODS = ("border", "slot", "tag", "photo_finder")
+INCIDENT_METHODS = ("border", "slot", "tag", "tag_photo", "photo_finder")
 # 앱 설정에서 고르는 사건 경보 모드 (v0.10, api.md 15장): mode 1 border / mode 2 slot / mode 3 tag
-INCIDENT_MODES = ("border", "slot", "tag")
+INCIDENT_MODES = ("border", "slot", "tag", "tag_photo")   # v0.11: mode 4 tag_photo (api.md 16장)
 DETECT_BACKENDS = ("openai", "fake")
 
 
@@ -87,6 +87,7 @@ class IncidentCfg:
     llm_reasoning_effort: str = "low"
     llm_image_detail: str = "auto"
     llm_language: str = "Korean"
+    llm_risk_bias: bool = False   # (2026-12-05) true = 조금이라도 위험 가능성이 있으면 위험으로 답하게 하는 프롬프트 (시연용)
     llm_timeout_s: float = 60.0
     llm_max_retries: int = 2
     llm_max_output_tokens: int = 4000
@@ -108,6 +109,12 @@ class InspectCfg:
     gain_per_s: float = 0.8
     max_speed_cm_s: float = 10.0
     center_tol_cm: float = 2.5
+    hold_radius_cm: float = 1.5      # 이 안이면 수평 속도 0 (rc 최소값 때문에 목표 근처에서 왔다 갔다 하지 않게)
+    # (2026-12-05 사용자 결정) false = 하강·회전·정밀 정렬 없이 비행 고도에서: 사진 쪽으로 가볍게 다가가(nudge) 바로 촬영 요청
+    align_before_capture: bool = True
+    nudge_tol_cm: float = 6.0        # 다가가기: 사진 중심이 이 안에 한 번 들어오면 멈춤 (머무를 필요 없음)
+    nudge_timeout_s: float = 8.0     # 다가가기 최대 시간. 지나도 촬영은 요청한다
+    descend_radius_cm: float = 8.0   # 사진 중심이 이 안이면 회전·하강 시작 (예전엔 center_tol_cm x 2 = 5cm)
     yaw_tol_deg: float = 6.0
     rotate_settle_s: float = 0.5
     vz_gain_per_s: float = 0.8
@@ -126,6 +133,29 @@ class InspectCfg:
     def outer_cm(self) -> tuple[float, float]:
         """바깥 테두리 (짧은 변, 긴 변) cm."""
         return self.photo_short_cm + 2 * self.border_cm, self.photo_long_cm + 2 * self.border_cm
+
+
+@dataclass(frozen=True)
+class DemoCfg:
+    """차 따라가기 시연 시퀀스 (2026-12-05, api.md 17장)."""
+    car_start_cm: tuple[float, float] = (178.2, 26.9)
+    car_start_yaw_deg: float = 330.0
+    car_route_cm: tuple[tuple[float, float], ...] = ((103.2, 156.8), (51.2, 126.8))
+    car_speed_mm_s: float = 60.0
+    drone_hover_cm: tuple[float, float] = (138.2, 96.2)
+    hover_settle_s: float = 2.0
+    detect_timeout_s: float = 60.0
+    end_hold_s: float = 3.0
+    follow_when_ahead_cm: float = 6.0
+
+
+@dataclass(frozen=True)
+class TagPhotoCfg:
+    """mode 4: 태그 옆 고정 사진 (2026-12-02~, api.md 16장)."""
+    anchor_tag_id: int = 6
+    gap_cm: float = 0.0
+    border_max_offset_cm: float = 8.0
+    tag_fix_max_age_s: float = 0.6
 
 
 @dataclass(frozen=True)
@@ -242,6 +272,11 @@ class TelloCfg:
     face_settle_s: float = 0.5          # 회전 뒤 센서·카메라가 안정될 때까지 기다리는 시간
     # 속도 명령 rc (UGV 따라가기, 2026-11-25): rc 값(-100~100) = cm/s x rc_per_cm_s. 실물에서 맞춰야 한다
     rc_per_cm_s: float = 1.0
+    # (2026-12-02 실물) rc 값이 이보다 작으면(0은 제외) 방향은 그대로 두고 이 크기까지 올린다 — TT는 rc 3~7에 거의 안 움직였음.
+    # 수평(앞·오른쪽)은 둘 중 큰 쪽이 rc_min이 되게 함께 키우고, 상하는 따로. 0이면 끔(sim·mock 기본)
+    rc_min: float = 0.0
+    # (2026-12-05 실물) 이륙 대답이 빠지면 높이(tof 또는 h)가 이 이상이면 이륙한 것으로 보고 계속한다
+    takeoff_verify_cm: float = 30.0
     # real 전용: djitellopy 명령 응답 기다리는 시간·시도 횟수 (기본값 = djitellopy 기본 7초·3번).
     # 3번이면 7초 넘게 걸린 이동·회전을 다시 보내 두 번 실행된다(2026-11-29 실물: go 두 번, cw 163 → 326°).
     cmd_timeout_s: float = 7.0
@@ -267,7 +302,7 @@ class AlignCfg:
 class FollowCfg:
     """UGV 따라가기 (2026-11-25~): 드론 하단 카메라가 본 차 태그의 '드론 기준 상대 위치'로 rc 속도를 정한다."""
     enabled: bool = True
-    distance_cm: float = 12.0      # 차 뒤 이 거리에 뜬다 ([ugv] follow_distance_cm에서 읽음)
+    distance_cm: float = 6.0       # 차 뒤 이 거리에 뜬다 ([ugv] follow_distance_cm에서 읽음)
     period_s: float = 0.1          # 속도 명령 간격
     gain_per_s: float = 0.8        # 속도(cm/s) = 거리 오차(cm) x 이 값
     max_speed_cm_s: float = 15.0   # 수평 속도 상한
@@ -358,6 +393,8 @@ class Settings:
     car: CarCfg = field(default_factory=CarCfg)
     follow: FollowCfg = field(default_factory=FollowCfg)
     inspect: InspectCfg = field(default_factory=InspectCfg)
+    tag_photo: TagPhotoCfg = field(default_factory=TagPhotoCfg)
+    demo: DemoCfg = field(default_factory=DemoCfg)
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -411,6 +448,13 @@ def _incident(table: dict[str, Any] | None) -> IncidentCfg:
     c = _sub(IncidentCfg, table)
     ids = c.alert_tag_ids
     return replace(c, alert_tag_ids=tuple(ids) if isinstance(ids, (list, tuple)) else ())
+
+
+def _demo(table: dict[str, Any] | None) -> DemoCfg:
+    c = _sub(DemoCfg, table)
+    xy = lambda p: (float(p[0]), float(p[1]))
+    return replace(c, car_start_cm=xy(c.car_start_cm), drone_hover_cm=xy(c.drone_hover_cm),
+                   car_route_cm=tuple(xy(p) for p in c.car_route_cm))
 
 
 def _follow(raw: dict[str, Any]) -> FollowCfg:
@@ -467,6 +511,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
         car=_car(raw.get("car")),
         follow=_follow(raw),
         inspect=_sub(InspectCfg, raw.get("inspect")),
+        tag_photo=_sub(TagPhotoCfg, raw.get("tag_photo")),
+        demo=_demo(raw.get("demo")),
         raw=raw,
     )
     validate(s)
@@ -534,12 +580,27 @@ def validate(s: Settings) -> None:
     i = s.inspect
     if not (i.photo_short_cm > 0 and i.photo_long_cm >= i.photo_short_cm and i.border_cm > 0):
         errs.append("[inspect] 사진 크기가 이상합니다 (photo_long_cm >= photo_short_cm > 0, border_cm > 0)")
+    if i.nudge_tol_cm <= 0 or i.nudge_timeout_s < 0:
+        errs.append("[inspect] nudge_tol_cm > 0, nudge_timeout_s >= 0 이어야 합니다")
+    if not (0 <= i.hold_radius_cm < i.center_tol_cm <= i.descend_radius_cm):
+        errs.append("[inspect] 0 <= hold_radius_cm < center_tol_cm <= descend_radius_cm 이어야 합니다")
+    if s.real.rc_min < 0 or s.real.rc_min > 100 or s.sim.rc_min < 0 or s.sim.rc_min > 100:
+        errs.append("[real]/[sim] rc_min은 0~100이어야 합니다")
     if not (i.trigger_min_obs >= 1 and i.trigger_window_s > 0 and i.period_s > 0 and i.gain_per_s > 0
             and 0 < i.max_speed_cm_s <= 100 and i.vz_gain_per_s > 0 and 0 < i.max_vz_cm_s <= 100
             and i.center_tol_cm > 0 and i.yaw_tol_deg > 0 and i.alt_tol_cm > 0 and 0 < i.fill_frac <= 1
             and i.settle_s >= 0 and 0 < i.lost_s <= i.coast_s and 0 <= i.coast_scale <= 1
             and i.align_timeout_s > 0 and i.capture_timeout_s > 0):
         errs.append("[inspect] 정렬 값이 이상합니다 (양수여야 하는 값, 0 < fill_frac <= 1, 0 < lost_s <= coast_s, 0 <= coast_scale <= 1)")
+    dm = s.demo
+    inside = lambda p: 0 <= p[0] <= s.map_width_cm and 0 <= p[1] <= s.map_height_cm
+    if not (dm.car_route_cm and all(inside(p) for p in (dm.car_start_cm, dm.drone_hover_cm, *dm.car_route_cm))):
+        errs.append("[demo] 출발점·경로점·드론 위치는 지도 안이어야 하고 경로점이 하나 이상 있어야 합니다")
+    if dm.hover_settle_s < 0 or dm.detect_timeout_s <= 0 or dm.end_hold_s < 0 or dm.car_speed_mm_s <= 0:
+        errs.append("[demo] hover_settle_s >= 0, detect_timeout_s > 0, end_hold_s >= 0, car_speed_mm_s > 0 이어야 합니다")
+    tp = s.tag_photo
+    if tp.gap_cm < 0 or tp.border_max_offset_cm <= 0 or tp.tag_fix_max_age_s <= 0:
+        errs.append("[tag_photo] gap_cm >= 0, border_max_offset_cm > 0, tag_fix_max_age_s > 0 이어야 합니다")
     if i.min_alt_cm > L.max_alt_cm:
         errs.append("[inspect] min_alt_cm이 [limits] max_alt_cm보다 큽니다")
     if errs:

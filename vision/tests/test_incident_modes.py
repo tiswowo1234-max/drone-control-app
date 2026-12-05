@@ -187,9 +187,9 @@ def test_photo_capture_ignored_outside_border(settings):
     assert b._capture_req is None                                  # tag 모드: 무시 (로그만)
     b.request_incident_mode("border")
     b.request_capture("cap-2")                                     # 전환 요청이 아직 적용 전이어도 border면 받는다
-    assert b._capture_req[0] == "cap-2"
+    assert b._capture_req.id == "cap-2"
     b.apply_incident_mode()
-    assert b._capture_req[0] == "cap-2"                            # border로 바꿀 때는 지우지 않는다
+    assert b._capture_req.id == "cap-2"                            # border로 바꿀 때는 지우지 않는다
     b.request_incident_mode("slot")
     b.apply_incident_mode()
     assert b._capture_req is None                                  # border를 떠나면 버린다

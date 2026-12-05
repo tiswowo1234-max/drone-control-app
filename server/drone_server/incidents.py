@@ -152,6 +152,7 @@ class IncidentStore:
         if capture_id is not None and (not isinstance(capture_id, str) or not capture_id or len(capture_id) > 64):
             raise IncidentError("BAD_REQUEST", "capture_id는 문자열(64자 이하) 또는 null이어야 합니다")
 
+        crop_source = _opt_str(body, "crop_source", ("border", "tag"))
         tag_id = body.get("tag_id")
         if tag_id is not None and (isinstance(tag_id, bool) or not isinstance(tag_id, int) or tag_id < 0):
             raise IncidentError("BAD_REQUEST", "tag_id는 0 이상 정수 또는 null이어야 합니다")
@@ -183,6 +184,7 @@ class IncidentStore:
             "detection_error": None,
             "capture_id": capture_id,
             "tag_id": tag_id,
+            "crop_source": crop_source,
         }
         inc = Incident(inc_id, now, data, photo)
         self._items.appendleft(inc)

@@ -341,7 +341,8 @@ state.ugv {x_cm, y_cm, yaw_deg, age_s} ◀────────────�
 ## 12. 사건 경보 모드 3가지 (v0.10) + 검은 테두리 사진 확인 (v0.9)
 - 앱 설정에서 `border`(mode 1, LLM) / `slot`(mode 2) / `tag`(mode 3) 선택 → `cmd set_incident_mode` → `Controller._c_set_incident_mode` → `VisionLink.set_incident_mode`(연결 프로그램에 `incident_mode`). 지금 값은 `Controller.incident_mode`, `state.incident_mode`. 명세 15장.
 - mode 3: vision이 경보 태그를 보면 `POST /vision/incident`(`method: "tag"`, `tag_id`) → `app.py`가 모드·번호·중복(`Controller.alerted_tags`)을 보고 사건 + `TAG_ALERT` → `Controller.on_tag_alert`가 `moving`·`returning`·`following`이면 미션 취소 + 호버링. 시험 `server/tests/test_modes.py`.
-- LLM은 `method == "border"` 사건만(`app.py`).
+- LLM은 `method`가 `border`·`tag_photo`인 사건만(`app.py`).
+- mode 4 `tag_photo`(v0.11, 16장): `tags.tag_photo_geometry`가 태그 지도로 사진 중심·방향·모서리 계산 → `cmd photo_check` → `Controller._m_tag_photo` → 같은 정렬 루프 `_inspect_align`에 관측 함수 `_make_tag_photo_observe`(테두리가 태그 기준과 `border_max_offset_cm` 안이면 테두리, 아니면 `VisionProvider.last_fix()`로 계산한 태그 기준) → 촬영 요청에 `expected`(테두리 못 찾으면 vision이 투영해 자름). 시험 `server/tests/test_tag_photo.py`.
 
 - 명세: api.md 14장. 설정: `[inspect]`, `[incident] method = "border"`·`detect`·`llm_*`, 합성 카메라용 `[[demo_photos]]`.
 - 흐름: `goto`가 감지를 켬(`Controller.inspect_armed`) → vision `border.py`가 테두리를 찾아 `POST /vision/photo_rel` →

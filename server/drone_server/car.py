@@ -160,6 +160,14 @@ class CarTracker:
                                f"차가 켜진 뒤 이미 {math.hypot(x_mm, y_mm):.0f}mm 움직여 출발 지점 위치를 잡지 않았습니다 — "
                                "차를 출발 지점에 놓고 다시 켜거나 드론으로 차를 인식하세요")
 
+    def set_start_here(self, x_cm: float, y_cm: float, yaw_deg: float) -> bool:
+        """차가 지금 (x, y)에 yaw 방향으로 놓여 있다고 보고 기준점을 잡는다 (시연 시작, api.md 17장). 엔코더 값이 없으면 False."""
+        if self.odom is None:
+            return False
+        self.anchor = OdomToMap.from_pair(x_cm, y_cm, yaw_deg, *self.odom)
+        self.anchor_at, self.anchor_kind = self._clock(), "start"
+        return True
+
     def on_vision(self, x_cm: float, y_cm: float, yaw_deg: float) -> bool:
         """드론 인식 한 번. 엔코더 값이 있으면 기준점을 새로 잡는다. 처음 잡았으면 True."""
         now = self._clock()

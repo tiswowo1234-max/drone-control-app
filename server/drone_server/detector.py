@@ -88,9 +88,18 @@ DETECTION_FORMAT = {"type": "json_schema", "name": "detection",
 
 
 # ---------------------------------------------------------------- 조원 prompts/*.j2
-def system_prompt(language: str) -> str:
-    """조원 `prompts/system.j2`를 같은 값으로 렌더링한 것."""
+# (2026-12-05 사용자 결정) 위험 편향: 실물 시연에서 어둡고 작은 위험 사진을 '이상 없음'으로 판단 → 조금이라도 위험하면 위험으로.
+# 애매하면 사람이 한 번 더 확인하게(needs_human_review) 하고, 그래도 추정하는 상황을 description에 쓰게 한다 (3문장).
+RISK_BIAS = """If there is even a slight possibility of danger, set is_abnormal to true.
+If the situation is ambiguous (for example the image is dark, blurry or unclear), set needs_human_review to true so that an officer checks it again.
+In that case, still write in description the most likely situation you estimate and why it is uncertain.
+"""
+
+
+def system_prompt(language: str, risk_bias: bool = False) -> str:
+    """조원 `prompts/system.j2`를 같은 값으로 렌더링한 것 (+ 위아래 판단 단락, risk_bias면 위험 편향 단락)."""
     urg = "\n".join(f"  - {k}: {v}" for k, v in URGENCY_DEFINITIONS.items())
+    bias = ("\n" + RISK_BIAS) if risk_bias else ""
     return f"""You are an incident triage assistant for the KAIST campus police.
 You will receive one photo captured by a campus patrol drone. Decide whether it shows an abnormal situation that campus police should know about.
 
@@ -114,7 +123,7 @@ Fill the fields as follows:
 - description: Two or three sentences for the responding officer: what is happening, where in the frame, what action is recommended, and what makes the judgment uncertain, if anything.
 
 Write "observations" and "description" in {language}. Always keep "category" and "urgency" in English.
-"""
+{bias}"""
 
 
 def user_prompt(image_id: str, captured_at: str | None, location: str | None) -> str:
@@ -207,7 +216,7 @@ class OpenAIDetector:
         self.spend_log = spend_log
         self.env_file = env_file
         self._client = None
-        self._sys = system_prompt(cfg.llm_language)
+        self._sys = system_prompt(cfg.llm_language, cfg.llm_risk_bias)
 
     def _get_client(self):
         if self._client is None:

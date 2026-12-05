@@ -1,4 +1,4 @@
-# 앱 ⇄ 중계 서버 API 명세 (초안 v0.10)
+# 앱 ⇄ 중계 서버 API 명세 (초안 v0.12)
 
 > 상태: **초안**. 2단계(2026-11-21~)부터 조원 위치 인식 코드는 우리 프로젝트 `vision/`에 병합되어 이 명세를 따른다.
 > 전체 흐름: XIAO 카메라 →(Wi-Fi 영상)→ `vision/` 연결 프로그램 →(7·8·9장)→ 중계 서버(노트북) →(3·10장)→ 앱
@@ -129,6 +129,8 @@
 | `FOLLOW_EDGE` | (v0.8, warn) 따라가다 지도 경계·비행 반경·금지 구역에 닿아 그 방향 속도를 0으로 함 (따라가기는 계속) |
 | `PHOTO_FOUND` · `PHOTO_LOST` · `PHOTO_CAPTURE_FAILED` · `INSPECT_TIMEOUT` · `INSPECT_DONE` · `DETECT_DONE` · `DETECT_FAILED` | (v0.9) 검은 테두리 사진 확인·LLM 판별 (14.4) |
 | `TAG_ALERT` | (v0.10, warn) mode 3 경보 태그 인식 — 멈추고 호버링 (15.3) |
+| `DEMO_START` · `DEMO_CAR_STARTED` · `DEMO_FOLLOW` · `DEMO_DONE` · `DEMO_FAILED` | (v0.12) 차 따라가기 시연 시퀀스 (17장) |
+| `PHOTO_CHECK_START` · `PHOTO_CHECK_TAG_ONLY` | (v0.11) mode 4 사진 확인 시작 / 테두리를 못 찾아 태그 기준으로 정렬·촬영 (16장) |
 | `INCIDENT_NEW` | 새 사건 사진이 보고됨 (3.5의 `incident` 메시지와 함께 보낸다. 앱은 `incident`를 처리하면 이 event는 무시해도 된다) |
 
 ### 3.5 `incident` — 새 사건 보고 (v0.7)
@@ -170,6 +172,7 @@
 | `detection_error` | (v0.9) `failed`일 때 한국어 이유, 아니면 `null` |
 | `capture_id` | (v0.9) 서버가 요청한 촬영(14.3)이면 그 id, 아니면 `null` |
 | `tag_id` | (v0.10) mode 3(`method: "tag"`) 경보 태그 번호, 아니면 `null` (15장) |
+| `crop_source` | (v0.11) mode 4 사진을 무엇으로 잘랐나: `border`(검은 테두리) / `tag`(태그로 계산한 위치 — 테두리 못 찾음), 그 밖은 `null` (16장) |
 
 `detection`이 있을 때 (조원 코드 `LLM_detects/schema.py`의 `Detection`과 같음):
 ```json
@@ -201,7 +204,9 @@
 | `land` | — | 그 자리에 착륙 |
 | `return_home` | — | `home`으로 이동한 뒤 착륙 |
 | `set_vision_mode` | `mode`: `esp32` / `tt_down` | (v0.7) 위치 추적 카메라 전환 (11장). `idle`·`hovering`일 때만, 아니면 `BUSY`. 목록에 없는 값이면 `BAD_REQUEST` |
-| `set_incident_mode` | `mode`: `border` / `slot` / `tag` | (v0.10) 사건 경보 모드 전환 (15장). `idle`·`hovering`일 때만, 아니면 `BUSY` |
+| `set_incident_mode` | `mode`: `border` / `slot` / `tag` / `tag_photo` | (v0.10, v0.11에 `tag_photo` 추가) 사건 경보 모드 전환 (15장). `idle`·`hovering`일 때만, 아니면 `BUSY` |
+| `photo_check` | — | (v0.11) mode 4 '사진 확인': 태그 옆 고정 사진으로 가서 정렬·촬영·LLM (16장) |
+| `demo_start` | — | (v0.12) 차 따라가기 시연 시퀀스: 이륙 → 대로 위 대기 → 차 출발 → 차를 보면 자동 따라가기 → 끝 (17장) |
 | `follow_start` | — | (v0.8) 드론이 차 뒤를 따라 난다 (13.5). 비행 중(`hovering`)이고 드론 카메라가 차 태그를 `[follow] start_max_age_s` 안에 봤을 때만. 멈춤은 `stop` |
 | `emergency` | `confirm: true` | **모터 즉시 정지(추락)**. 앱에서 한 번 더 확인한 경우에만 보낸다 |
 
@@ -342,7 +347,8 @@
 | `photo_jpeg_b64` | ✅ | 잘라낸 사진을 JPEG로 만들어 base64로 바꾼 문자열. 최대 `[incident] max_photo_kb` KB(디코딩 후) |
 | `ts` | | 찍은 시각 (유닉스 초). 없으면 서버가 받은 시각 |
 | `mode` | | 찍은 카메라 모드 `esp32` / `tt_down` (11장). 성능 비교용으로 앱에 그대로 전달 |
-| `method` | | `border`(v0.9, 검은 테두리 사진 확인, 14장) / `slot`(슬롯 촬영) / `tag`(v0.10, 경보 태그, 15장) / `photo_finder`(조원 사진 찾기) |
+| `method` | | `border`(v0.9, 검은 테두리 사진 확인, 14장) / `slot`(슬롯 촬영) / `tag`(v0.10, 경보 태그, 15장) / `tag_photo`(v0.11, 태그 옆 고정 사진, 16장) / `photo_finder`(조원 사진 찾기) |
+| `crop_source` | | (v0.11) `method: "tag_photo"`일 때: `border` / `tag` |
 | `tag_id` | | (v0.10) `method: "tag"`일 때 필수: 본 경보 태그 번호 (`[incident] alert_tag_ids` 안) |
 | `capture_id` | | (v0.9) 서버의 촬영 요청(14.3) id 문자열. 있으면 중복 판정을 하지 않는다 |
 | `slot` | | 1~4. 모르면 생략 또는 `null` |
@@ -611,6 +617,73 @@ S1~S4 슬롯 촬영(9장)을 대신한다(`[incident] method = "border"`). 설�
     **진행 중 미션을 취소하고 호버링**한다(`hovering`이면 그대로). 이륙·정렬(`taking_off`)·착륙·비상정지·사진 확인(`inspecting`) 중에는 멈추지 않고 알리기만 한다.
   - 다음 명령(출동·귀환 등)은 사용자가 내린다. 이미 알린 태그는 다시 멈추게 하지 않는다.
 
+## 16. mode 4: 태그 옆 고정 사진 확인 (v0.11, 2026-12-02)
+2026-12-02 실물에서 mode 1(출동 중 아무 데서나 검은 테두리 찾기)의 인식률이 낮아, **사진을 지도 태그 옆에 고정**하고 태그로 위치를 알고 가는 모드를 더한다.
+설정 `[tag_photo]`, 사진 크기는 `[inspect]`.
+
+### 16.1 사진 배치와 계산 (서버)
+- 사진(바깥 17×23cm)을 `[tag_photo] anchor_tag_id`(기본 6) 태그 인쇄물(50mm)의 **윗변**(태그 무늬 위쪽, 태그 지도 `corners_xy_m`의 TL→TR 변 쪽)에
+  `gap_cm` 띄워(기본 0, 맞닿음) **세로로**(긴 변이 태그에서 멀어지는 방향) 붙인다. 6번 태그는 지도에서 반시계 약 32° 돌아 있어 사진도 같이 돈다.
+- 태그 위쪽 단위벡터 `u` = (TL·TR 가운데) − (BL·BR 가운데) 정규화. 사진 중심 = 태그 중심 + `u` × (인쇄물/2 + `gap_cm` + 23/2).
+  긴 변 방향 `axis_deg` = `u`의 지도 yaw(위쪽 0°, 시계 +). 네 모서리(바깥 테두리) = 위쪽(태그에서 먼 쪽) 왼쪽부터 시계 방향 TL·TR·BR·BL.
+- `config`에 추가: `"tag_photo": {"anchor_tag_id": 6, "center_cm": {"x_cm": .., "y_cm": ..}, "axis_deg": .., "corners_cm": [[x, y] × 4]}` (태그 지도에 없으면 `null`).
+  `incident_modes`에 `"tag_photo"` 추가.
+
+### 16.2 앱 ⇄ 서버
+- 설정의 '사건 경보 모드'에 **mode 4 · 태그 옆 고정 사진 (AI 판별)** (`tag_photo`). 지도에 사진 자리(`config.tag_photo.corners_cm`)를 그린다.
+- mode 4일 때 지도 화면에 **'사진 확인'** 버튼 → `{"type":"cmd","id":"c-1","cmd":"photo_check"}`.
+  - 거부: 모드가 `tag_photo`가 아니면 `BAD_REQUEST`("설정에서 mode 4를 고르세요"), `config.tag_photo` 없음 `BAD_REQUEST`, 연결 안 됨 `NOT_CONNECTED`,
+    착륙·비상정지 중 `BUSY`, 이륙 중(`taking_off`) `BUSY`, 사진 확인 중(`inspecting`)이면 무시(이미 진행 중), 배터리 부족 `LOW_BATTERY`. 사진 위치가 지도 경계·반경 밖이면 `check_target` 오류.
+  - 착지 상태면 이륙(+초기 정렬)부터 한다. 출동·귀환·따라가기 중이면 그것을 취소하고 시작한다.
+
+### 16.3 서버 미션 `_m_tag_photo` (mode `inspecting`)
+1. `PHOTO_CHECK_START` → (착지면 이륙·초기 정렬) → 사진 중심으로 `move_to`(비행 고도) → 드론 앞뒤 축을 사진 긴 변에 맞춰 회전(`rotate_by`).
+2. **정렬**(14.3과 같은 rc 루프·허용 오차·촬영 높이 `inspect_alt_cm`): 관측 = 둘 중 하나
+   - **테두리:** `POST /vision/photo_rel`(14.2)이 `lost_s` 안에 왔고, 태그 기준 관측과 `border_max_offset_cm` 안이면(태그 기준이 없으면 그냥) 테두리 값.
+   - **태그 기준:** 그 밖이면 최근 카메라 위치(측정값, `tag_fix_max_age_s` 안, `/vision/pose`)와 방향으로 계산한 사진의 드론 기준 위치. 높이는 드론 고도.
+   - 처음으로 태그 기준만 쓰게 되면 `PHOTO_CHECK_TAG_ONLY`(info, 한 번). 둘 다 없으면 14.3의 놓침(`lost_s`/`coast_s` → `PHOTO_LOST`).
+3. **촬영 요청**(14.3 `photo_capture`)에 `"expected": {"center_m": [x, y], "corners_m": [[x, y] × 4], "axis_deg": ..}`(16.1, m)를 넣는다.
+   연결 프로그램은 테두리가 화면에 다 보이고 그 중심이 `expected`에서 `border_max_offset_cm` 안이면 테두리로, 아니면 그 장의 **측정된** 드론 자세로
+   `corners_m`을 화면에 투영해 잘라(14.3과 같은 세로 사진) `POST /vision/incident`에 `"method": "tag_photo"`, `"crop_source": "border" | "tag"`, `capture_id`를 넣어 보낸다.
+   둘 다 안 되면 보내지 않는다(서버 `PHOTO_CAPTURE_FAILED`).
+4. 사건 → LLM 판별(14.5, mode 4도 LLM 사용) → 비행 고도로 올라가 호버링, `INSPECT_DONE`. stop·land·emergency·goto·앱 끊김 착륙이 먼저인 것은 같다.
+- 연결 프로그램은 `tag_photo` 모드에서 `border` 모드와 같이 테두리를 찾아 `photo_rel`을 보낸다(출동 중 자동 시작은 서버가 하지 않음 — 버튼으로만).
+
+### 16.4 밝기 보정 (mode 1·4 공통, 2026-12-02)
+- 실물에서 자동 노출·인쇄물 반사로 검은 테두리가 회색으로 찍히면 절대 밝기 기준(`max_border_gray` 100, `min_contrast` 35)에 걸렸다.
+- 밝기: 테두리 띠 ≤ max(`max_border_gray`, 바깥 띠 × `border_ratio_max`). 대비: (바깥 − 테두리) ≥ min(`min_contrast`, 바깥 × `min_contrast_ratio`).
+- `clahe = true`면 국소 대비 보정(CLAHE)한 화면에서도 후보를 찾는다(검사 밝기는 원본 기준).
+- 못 찾은 이유(가장 큰 후보가 걸린 검사)를 연결 프로그램 상태 줄과 `[사진 후보]` 로그에 남긴다 — 실물 조정용.
+
+### 16.5 비행 고도에서 바로 촬영 (2026-12-05, 사용자 결정 — 14.3·16.3의 하강·정렬을 대신함)
+- 12-05 실물: 정렬이 사진 중심을 사이에 두고 ±10cm로 33초 진동(카메라 위치 지연)하다 `INSPECT_TIMEOUT` → **하강해서 찍는 기능은 포기**.
+- `[inspect] align_before_capture = false`(기본, true면 예전 14.3 하강·회전·정밀 정렬)이면 mode 1·4 모두:
+  1. 멈춤(mode 1: 사진 발견 즉시 / mode 4: 사진 자리로 `move_to` 뒤) → 회전·하강 없음.
+  2. **다가가기:** 관측(14.2 테두리, mode 4는 16.3처럼 테두리 또는 태그 기준) 쪽으로 rc로 가다가 사진 중심이 `nudge_tol_cm`(6) 안에 **한 번** 들어오면 멈춘다(머무를 필요 없음). `nudge_timeout_s`(8) 안에 못 들어와도 다음으로 간다.
+  3. **촬영 요청**(14.3/16.3과 같은 `photo_capture`). 연결 프로그램은 테두리가 다 보이는 인식이 `capture_stable_window_s`(2초) 안에
+     `capture_stable_count`(3)번, 드론 기준 위치가 서로 `capture_stable_cm`(4) 안이면 **'확실히 인식'**으로 보고 그 장을 잘라 보낸다(`capture_wait_s` 6초까지 기다림).
+     mode 4는 마감까지 확실하지 않으면 태그 기준으로 자른다(`[tag_photo] tag_fallback_after_frac` 1.0 = 마감에만).
+  4. 서버 `capture_timeout_s`(8) 안에 받으면 `INSPECT_DONE` → LLM(14.5). 고도는 그대로(올라가기 없음), 제자리 호버링.
+- 50cm에서는 사진 안쪽이 화면에서 약 55px라 30cm 촬영보다 흐리다(LLM 판별 품질에 영향 가능).
+
+## 17. 차 따라가기 시연 시퀀스 (v0.12, 2026-12-05)
+버튼 하나로 정해진 순서를 끝까지 진행한다. 설정 `[demo]`. 차 기능(13장)·드론 따라가기(13.5)를 그대로 쓴다.
+```
+앱 차 패널 '시연 시작' → cmd demo_start
+ 1. 드론: (착지면) 이륙 + 초기 정렬 → drone_hover_cm(대로 위, 기본 (138.2, 96.2))로 이동 → 호버링 hover_settle_s
+ 2. 차: car_start_cm(정문 뒤 50cm, (178.2, 26.9))에 car_start_yaw_deg(330°)로 놓여 있다고 보고 기준점을 잡음
+        → car_route_cm 경로 출발 (1.5m 직진 → 왼쪽 90° → 60cm, car_speed_mm_s)
+ 3. 드론 카메라에 차 태그가 보이고, 차가 드론 밑을 지나 드론 기준 앞쪽 follow_when_ahead_cm(6) 이상 나오면 자동으로 따라가기 (mode following)
+ 4. 차 경로가 끝나고(CAR_ROUTE_DONE) end_hold_s 더 따라간 뒤 멈추고 호버링 → DEMO_DONE
+```
+- 명령 `{"type":"cmd","id":"c-1","cmd":"demo_start"}`. 거부: 차 기능 없음 `BAD_REQUEST`, 차 연결 안 됨 `CAR_NOT_CONNECTED`, 드론 연결 안 됨 `NOT_CONNECTED`,
+  착지(`idle`)·호버링(`hovering`)이 아니면 `BUSY`, 대기 자리가 지도·반경 밖이면 `check_target` 오류, 배터리 부족 `LOW_BATTERY`.
+- 차는 시연 전에 사람이 출발점에 대로 방향으로 놓는다(서버는 그 자리라고 믿고 시작한다).
+- event: `DEMO_START`(info) · `DEMO_CAR_STARTED`(info, 차 출발) · `DEMO_FOLLOW`(info, 차 발견 → 따라가기) · `DEMO_DONE`(info) ·
+  `DEMO_FAILED`(warn, 차 출발 뒤 `detect_timeout_s` 안에 드론이 차를 못 봄). 그 사이 기존 `ALIGN_*`·`FOLLOW_START`·`CAR_ROUTE_DONE`·`UGV_LOST`도 나온다.
+- 미션이라 stop·land·emergency·goto·return_home·앱 끊김 자동 착륙이 먼저다. **시연이 끝나기 전에 멈추면(실패·정지·착륙·차 놓침) 차에도 STOP을 보낸다.**
+- 차가 드론 뒤에서 다가오며 보이면 따라가지 않고 제자리에서 기다린다(2026-12-05 실물: 바로 따라가니 드론이 차 뒤로 가려고 뒤로 날아가 차와 엇갈렸고 차가 화면 앞으로 빠져나가 `UGV_LOST`). 앞쪽 `follow_when_ahead_cm` 이상에서 시작하면 드론은 앞으로만 쫓아간다. 메시지는 바뀌지 않음.
+
 ## 변경 기록
 | 버전 | 날짜 | 내용 |
 |---|---|---|
@@ -624,3 +697,6 @@ S1~S4 슬롯 촬영(9장)을 대신한다(`[incident] method = "border"`). 설�
 | 0.8 | 2026-11-25 | 차(UGV, 미니 경찰차) 제어(13장): 서버가 조원 PWA와 같은 BLE 명령으로 차에 연결(`[car]`, `--car ble/mock/off`). `config.car`, `state.car`, 명령 `car_route`·`car_stop`·`car_estop`·`car_clear_estop`, 조이스틱 `car_drive`(응답 없음), 차 위치 = 드론 인식(`POST /vision/ugv`) + 엔코더, 오류 `CAR_*`, 이벤트 `CAR_*`, `/sim/truth`에 `ugv`. (추가) 드론 차 따라가기(13.5): `cmd follow_start`, `mode` `following`, 입력 `POST /vision/ugv_rel`, 오류 `NOT_FLYING`·`UGV_NOT_SEEN`, 이벤트 `FOLLOW_START`·`UGV_LOST`·`FOLLOW_EDGE`. (추가 2026-11-30) 위치 튐 거르기 `/vision/pose` 응답 `ignored: JUMP`(7.3), 차 출발 지점 기준점 `CAR_START_POSITION`·`CAR_START_SKIPPED`(13장) |
 | 0.9 | 2026-11-30 | 검은 테두리 사진 확인 + LLM 판별(14장): 슬롯 촬영 대신 `[incident] method = "border"`(`config.photo_slots` = `[]`). 입력 `POST /vision/photo_rel`, 서버 → vision `photo_capture`, 사건 `method` `border`·`capture_id`·`detection_status`·`detection_error`, 앱 메시지 `incident_update`, `mode` `inspecting`, event `PHOTO_FOUND`·`PHOTO_LOST`·`INSPECT_TIMEOUT`·`PHOTO_CAPTURE_FAILED`·`INSPECT_DONE`·`DETECT_DONE`·`DETECT_FAILED`. AI 판별 켬(조원 OpenAI 코드) |
 | 0.10 | 2026-11-30 | 사건 경보 모드 3가지를 앱 설정에서 선택(15장): `border`(mode 1, LLM) / `slot`(mode 2) / `tag`(mode 3, 지도 태그 `alert_tag_ids` 인식 시 멈춤·경보). `cmd set_incident_mode`, `state.incident_mode`, `config.incident_modes`·`alert_tags`, `config.photo_slots` 항상 전체, 서버 → vision `incident_mode`, 사건 `method` `tag`·`tag_id`, event `TAG_ALERT`. LLM은 mode 1만 |
+| 0.11 | 2026-12-02 | mode 4 `tag_photo`(16장): 태그(기본 6번) 옆 고정 사진 — `cmd photo_check`, `config.tag_photo`, `incident_modes`에 추가, `photo_capture.expected`, 사건 `method` `tag_photo`·`crop_source`, event `PHOTO_CHECK_START`·`PHOTO_CHECK_TAG_ONLY`. 테두리 감지 밝기 보정(16.4, 상대 밝기·대비, CLAHE, 못 찾은 이유 로그) |
+| 0.11 (추가) | 2026-12-05 | 메시지 형식 변화 없음: 하강·정밀 정렬 대신 비행 고도에서 다가가기 → '확실히 인식'(3번 같은 자리)한 장을 보냄(16.5, `[inspect] align_before_capture = false`) |
+| 0.12 | 2026-12-05 | 차 따라가기 시연 시퀀스(17장): `cmd demo_start`, event `DEMO_START`·`DEMO_CAR_STARTED`·`DEMO_FOLLOW`·`DEMO_DONE`·`DEMO_FAILED`, 설정 `[demo]` |

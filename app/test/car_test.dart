@@ -230,6 +230,23 @@ void main() {
       await finish(tester);
     });
 
+    testWidgets('시연 시작 버튼: 착지 상태에서 누르면 demo_start, 이동 중이면 꺼짐', (tester) async {
+      await start(tester);
+      link.push({...stateMsg(mode: 'idle'), 'car': carState()});
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('btn-car-mode')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('btn-demo-start')));
+      await tester.tap(find.byKey(const Key('btn-demo-start')));
+      await tester.pump();
+      expect(link.cmds.last['cmd'], 'demo_start');
+      link.push({...stateMsg(mode: 'moving'), 'car': carState()});
+      await tester.pump();
+      final btn = tester.widget<FilledButton>(find.byKey(const Key('btn-demo-start')));
+      expect(btn.onPressed, isNull);
+      await finish(tester);
+    });
+
     testWidgets('드론이 착지 상태면 따라가기 버튼이 꺼져 있다', (tester) async {
       await start(tester);
       link.push({...stateMsg(mode: 'idle'), 'car': carState()});

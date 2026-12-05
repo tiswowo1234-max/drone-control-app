@@ -111,4 +111,5 @@ def test_route_without_drone(settings):
 def test_settings_file_enables_start_at_main_gate():
     c = load_settings().car
     assert c.start_auto is True and c.start_cm == pytest.approx((153.2, 70.2))
-    assert c.mock_start_cm == pytest.approx(c.start_cm) and c.mock_start_yaw_deg == pytest.approx(c.start_yaw_deg)
+    # (2026-12-05) 가짜 차는 시연 출발점([demo] car_start_cm, 정문 뒤 50cm)에서 시작 — 방향은 정문 길 방향 그대로
+    assert c.mock_start_cm == pytest.approx(load_settings().demo.car_start_cm) and c.mock_start_yaw_deg == pytest.approx(c.start_yaw_deg)

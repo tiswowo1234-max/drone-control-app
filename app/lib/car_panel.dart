@@ -139,6 +139,8 @@ class _CarPanelState extends State<CarPanel> {
           const SizedBox(height: 4),
           _followRow(),
           const SizedBox(height: 4),
+          _demoRow(connected),
+          const SizedBox(height: 4),
           Text(
             widget.draft.isEmpty
                 ? '지도를 눌러 차가 갈 경로점을 찍으세요 (최대 ${widget.config.maxPoints}개)'
@@ -304,6 +306,30 @@ class _CarPanelState extends State<CarPanel> {
                 icon: const Icon(Icons.flight),
                 label: const Text('드론 따라가기'),
               ),
+      ],
+    );
+  }
+
+  /// 차 따라가기 시연 (docs/api.md v0.12 17장). 버튼 하나로 서버가 순서대로 진행한다. 멈춤 = 정지·착륙 버튼.
+  Widget _demoRow(bool carConnected) {
+    final m = widget.droneMode;
+    final canStart = _c.online && carConnected && (m == 'idle' || m == 'hovering');
+    final String hint = !carConnected
+        ? '시연: 차가 연결되어야 합니다'
+        : canStart
+            ? '시연: 차를 정문 뒤 50cm에 정문 길 방향으로 놓고 누르세요'
+            : '시연: 드론이 착지·호버링 중일 때 누를 수 있습니다';
+    return Row(
+      children: [
+        Expanded(child: Text(hint, key: const Key('demo-hint'), style: const TextStyle(fontSize: 12, color: Colors.black54))),
+        const SizedBox(width: 6),
+        FilledButton.icon(
+          key: const Key('btn-demo-start'),
+          style: FilledButton.styleFrom(backgroundColor: Colors.deepPurple),
+          onPressed: canStart ? () => _run('시연 시작', _c.demoStart) : null,
+          icon: const Icon(Icons.play_arrow),
+          label: const Text('시연 시작'),
+        ),
       ],
     );
   }

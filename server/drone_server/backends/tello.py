@@ -112,6 +112,7 @@ class TelloBackend(DroneBackend):
         self._ka_pending = False
         self._cmd_started_t: float | None = None   # 명령 스레드에서 지금 실행 중인 명령을 보낸 시각
         self._stuck_ka_at: float | None = None     # 대답이 늦은 명령 중에 마지막으로 유지 신호를 보낸 시각
+        self._taking_off = False                   # takeoff 대답을 기다리는 중 (대답이 늦으면 높이를 보고 유지 신호)
         self._ground_since: float | None = None
         self.self_landed = False  # TT가 스스로 착륙했다고 판단함 (컨트롤러가 읽고 지운다)
         # 방향 보정 (카메라로 잰 드론 방향 - TT 방향 센서). TT 센서는 켤 때 방향이 0°라 지도 위쪽과 다를 수 있다
@@ -340,6 +341,12 @@ class TelloBackend(DroneBackend):
             self._ground_since = None
             self.self_landed = True
 
+    def _airborne(self) -> bool:
+        """거리센서나 h가 takeoff_verify_cm 이상이면 떠 있다고 본다 (이륙 대답 유실 확인용)."""
+        lim = self.cfg.takeoff_verify_cm
+        vals = [self._raw.get(k) for k in ("tof", "h")]
+        return any(v is not None and float(v) >= lim for v in vals)
+
     def _on_ground(self) -> bool:
         h = self._raw.get("h", self._raw.get("tof"))
         return h is not None and self.cfg.ground_h_cm > 0 and float(h) <= self.cfg.ground_h_cm
@@ -351,7 +358,10 @@ class TelloBackend(DroneBackend):
         ka = self.cfg.keepalive_s
         stuck = self.cfg.stuck_keepalive_s
         st = self._cmd_started_t
-        if stuck > 0 and ka > 0 and self._flying and self._cmd is not None and st is not None:
+        # 이륙 대답을 기다리는 중이라도 이미 떠 있으면 보낸다 (2026-12-05 확인: 12-02 이륙 버튼 3번·12-05 시연 모두
+        # takeoff 대답이 빠진 채 드론은 떴고, 20초 기다리는 동안 유지 신호가 없어 17~19초에 스스로 착륙했다)
+        flying = self._flying or (self._taking_off and self._airborne())
+        if stuck > 0 and ka > 0 and flying and self._cmd is not None and st is not None:
             now = time.monotonic()
             if now - st >= stuck and (self._stuck_ka_at is None or now - self._stuck_ka_at >= ka):
                 self._stuck_ka_at = now
@@ -491,7 +501,21 @@ class TelloBackend(DroneBackend):
             await self._call(self._refresh)
             self.provider.reset(self._start_pose(self._raw))
         def takeoff():
-            self._cmd.takeoff()
+            self._taking_off = True        # 기다리는 동안 떠 있으면 유지 신호 (_maybe_keepalive)
+            try:
+                self._cmd.takeoff()
+            except Exception as e:  # noqa: BLE001
+                if not no_reply(e):
+                    raise
+                # 대답 유실 (2026-12-05 실물: 드론은 떴는데 대답이 안 와 20초 뒤 실패 처리 → 서버는 착지로 알고 시연 중단)
+                # → 높이로 실제로 떴는지 확인해, 떠 있으면 이륙한 것으로 보고 계속한다
+                self._refresh()
+                tof, h = self._raw.get("tof"), self._raw.get("h")
+                if not self._airborne():
+                    raise
+                log.warning("이륙 대답 없음 — 높이(거리센서 %s, h %s)로 보아 떠 있어 이륙한 것으로 보고 계속합니다", tof, h)
+            finally:
+                self._taking_off = False
             self._flying = True
             self.self_landed = False
             self._ground_since = None
@@ -582,10 +606,18 @@ class TelloBackend(DroneBackend):
     def _rc_values(self, fwd: float, right: float, up: float, yaw: float) -> tuple[int, int, int, int]:
         """드론 기준 cm/s → djitellopy send_rc_control(좌우, 앞뒤, 상하, 회전) 값 (-100~100, 오른쪽·앞·위·시계 +)."""
         k = self.cfg.rc_per_cm_s
+        rr, rf, ru = right * k, fwd * k, up * k
+        m = self.cfg.rc_min
+        if m > 0:
+            big = max(abs(rr), abs(rf))
+            if 0 < big < m:              # 수평: 방향은 그대로, 큰 축이 rc_min이 되게 함께 키움
+                rr, rf = rr * m / big, rf * m / big
+            if 0 < abs(ru) < m:          # 상하: 따로
+                ru = m if ru > 0 else -m
 
         def c(v: float) -> int:
             return int(max(-100, min(100, round(v))))
-        return c(right * k), c(fwd * k), c(up * k), c(yaw)
+        return c(rr), c(rf), c(ru), c(yaw)
 
     def _velocity_moved(self, now: float) -> tuple[float, float, float] | None:
         """지난 set_velocity 속도로 지금까지 움직였을 지도 변위 (cm). 멈춰 있었으면 None."""
@@ -602,7 +634,9 @@ class TelloBackend(DroneBackend):
         if not self._flying:
             raise BackendError("비행 중이 아닙니다")
         args = self._rc_values(fwd_cm_s, right_cm_s, up_cm_s, yaw_deg_s)
-        new_vel = (float(fwd_cm_s), float(right_cm_s), float(up_cm_s))
+        k = self.cfg.rc_per_cm_s or 1.0
+        # 추정 위치는 실제로 보낸 rc(최소값으로 올렸을 수 있음)로 옮긴다
+        new_vel = (args[1] / k, args[0] / k, args[2] / k)
 
         def rc():
             now = time.monotonic()

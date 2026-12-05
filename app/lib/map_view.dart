@@ -23,6 +23,7 @@ class MapView extends StatefulWidget {
     this.onSlotTap,
     this.showSlots = true,
     this.alertTags = const [],
+    this.tagPhoto,
     this.incidents = const [],
     this.isIncidentAcked,
     this.onIncidentTap,
@@ -54,6 +55,9 @@ class MapView extends StatefulWidget {
 
   /// 그릴 경보 태그 (v0.10: 사건 경보 모드가 `tag`일 때만). 위치 모르는 태그는 건너뛴다.
   final List<AlertTag> alertTags;
+
+  /// 그릴 태그 옆 고정 사진 자리 (v0.11 16장: 사건 경보 모드가 `tag_photo`일 때만). null이면 안 그린다.
+  final TagPhoto? tagPhoto;
 
   List<PhotoSlot> get _slots => showSlots ? config.photoSlots : const [];
 
@@ -149,6 +153,15 @@ class _MapViewState extends State<MapView> {
                           ),
                         ),
                       ),
+                      if (widget.tagPhoto != null && widget.tagPhoto!.corners.length >= 3)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: CustomPaint(
+                              key: const Key('tag-photo-rect'),
+                              painter: _TagPhotoPainter(coords, widget.tagPhoto!),
+                            ),
+                          ),
+                        ),
                       Positioned.fill(
                         child: IgnorePointer(
                           child: CustomPaint(
@@ -210,6 +223,9 @@ class _MapViewState extends State<MapView> {
         for (final t in widget.alertTags)
           if (t.pos != null)
             _icon(coords.cmToPx(t.pos!), s, 26, child: _AlertTagLabel(tag: t)),
+        if (widget.tagPhoto != null)
+          _icon(coords.cmToPx(widget.tagPhoto!.center), s, 30,
+              child: _TagPhotoLabel(photo: widget.tagPhoto!)),
         for (final slot in widget._slots)
           _icon(coords.cmToPx(slot.center), s, 30,
               child: _SlotLabel(
@@ -493,6 +509,60 @@ class _AlertTagLabel extends StatelessWidget {
       ),
     );
   }
+}
+
+/// mode 4 태그 옆 고정 사진 이름표 (사진 중심, v0.11 16장)
+class _TagPhotoLabel extends StatelessWidget {
+  const _TagPhotoLabel({required this.photo});
+
+  final TagPhoto photo;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: '${photo.anchorTagId}번 태그 옆 고정 사진 ([사진 확인] 버튼으로 확인)',
+      child: Center(
+        child: DecoratedBox(
+          key: const Key('tag-photo-label'),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.8),
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: Colors.white, width: 1),
+          ),
+          child: const Padding(
+            padding: EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+            child: Text('사진',
+                style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// mode 4 태그 옆 고정 사진 자리: 검은 테두리 사각형 (`config.tag_photo.corners_cm`, v0.11 16.1)
+class _TagPhotoPainter extends CustomPainter {
+  _TagPhotoPainter(this.coords, this.photo);
+
+  final MapCoords coords;
+  final TagPhoto photo;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()..addPolygon([for (final c in photo.corners) coords.cmToPx(c)], true);
+    canvas.drawPath(path, Paint()..color = Colors.white.withValues(alpha: 0.45));
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Colors.black
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_TagPhotoPainter old) =>
+      old.coords.viewSize != coords.viewSize || old.photo != photo;
 }
 
 /// 사건 위치 표시 (미확인 = 빨강, 확인함 = 회색)

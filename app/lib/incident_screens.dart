@@ -139,6 +139,12 @@ class IncidentDetailScreen extends StatelessWidget {
                           '${i.droneZCm == null ? '' : ', 고도 ${i.droneZCm!.toStringAsFixed(0)} cm'}'),
               _row('카메라', visionModeKo(i.mode)),
               _row('방식', incidentMethodKo(i.method)),
+              // v0.11 16.3: 태그 옆 사진은 테두리로 잘랐는지, 테두리를 못 찾아 태그 위치로 잘랐는지
+              if (i.cropSource != null || i.method == 'tag_photo')
+                KeyedSubtree(
+                  key: const Key('incident-crop-source'),
+                  child: _row('잘라낸 기준', cropSourceKo(i.cropSource)),
+                ),
               _row('사건 번호', i.id),
               const SizedBox(height: 16),
               SizedBox(
